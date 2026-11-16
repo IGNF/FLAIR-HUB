@@ -170,6 +170,8 @@ class MultiModalSlicedDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         """Get a single sample containing multimodal raster patches and metadata."""
+        self.diff_dates = self._init_diff_dates()
+      
         row = self.df.iloc[idx]
         bounds = row.geometry.bounds
         tile_data: Dict[str, torch.Tensor] = {}
