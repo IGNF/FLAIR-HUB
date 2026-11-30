@@ -104,6 +104,7 @@ def load_config(path: str) -> dict:
         "num_worker": int(inference.get("num_workers", 0)),
         "img_pixels_detection": int(inference.get("patch_size", 2048)),
         "margin": int(inference.get("margin", 512)),
+        "blending": inference.get("blending", False),
         "output_px_meters": float(inference.get("output_resolution", 0.2)),
         "precision": str(inference.get("precision", "auto")),
         "modalities": modalities,
@@ -122,6 +123,12 @@ def validate_config(config: dict) -> None:
         raise FileNotFoundError(f"Model checkpoint not found: {config['model_weights']}")
     if config['batch_size'] < 1 or config['num_worker'] < 0 or config['margin'] < 0 or config['output_px_meters'] <= 0:
         raise ValueError('Invalid deployment batch size, workers, margin or resolution')
+    if not isinstance(config.get("blending", False), bool):
+        raise ValueError("inference.blending must be true or false")
+    # Seam cross-fade half-width: margin / 8.
+    config["blend_width"] = config["margin"] // 8 if config.get("blending") else 0
+    if config.get("blending") and not config["blend_width"]:
+        print("[!] inference.blending needs a margin of at least 8 px; writing tile centres only.")
     if config["img_pixels_detection"] <= 2 * config["margin"]:
         raise ValueError("inference.patch_size must be greater than twice inference.margin")
     if config["output_type"] not in {"argmax", "class_prob"}:
@@ -192,6 +199,8 @@ def config_recap_2(config: dict) -> None:
         f"|→ Patch / margin           : {config['img_pixels_detection']} / {config['margin']} px "
         f"({fmt(config['img_pixels_detection'] * resolution)} / {fmt(config['margin'] * resolution)} m)"
     )
+    if config.get("blend_width", 0):
+        print(f"|→ Seam blending            : on, {config['blend_width']} px each side of seams (margin / 8)")
     print("|→ Modality resolutions     :")
     for modality, value in config["modality_resolutions"].items():
         print(f"   - {modality:20}: {fmt(value)} m/px")

@@ -334,8 +334,12 @@ class OHEMCrossEntropyLoss(nn.Module):
         ignore_index: int = -100,
         thresh: float = 0.7,
         min_kept: int = 100000,
+        normalize_by: str = "all_pixels",
     ) -> None:
         super().__init__()
+        if normalize_by not in {"all_pixels", "valid_pixels"}:
+            raise ValueError("OHEM normalize_by must be all_pixels or valid_pixels")
+        self.normalize_by = normalize_by
         if min_kept <= 1:
             raise ValueError("OHEM min_kept must be greater than one")
         if not 0.0 <= thresh <= 1.0:
@@ -397,6 +401,10 @@ class OHEMCrossEntropyLoss(nn.Module):
             ignore_index=self.ignore_index,
             reduction="none",
         )
+        if self.normalize_by == "valid_pixels":
+            # Average over pixels that are not ignore_index (padding, rotation borders).
+            valid = (target != self.ignore_index).sum().clamp_min(1)
+            return (per_pixel_loss * selected_mask).sum() / valid
         return (per_pixel_loss * selected_mask).mean()
 
 
@@ -414,6 +422,7 @@ class CELovaszLoss(nn.Module):
         ohem_enabled: bool = False,
         ohem_thresh: float = 0.7,
         ohem_min_kept: int = 100000,
+        ohem_normalize_by: str = "all_pixels",
     ) -> None:
         super().__init__()
         self.ce_weight = ce_weight
@@ -425,6 +434,7 @@ class CELovaszLoss(nn.Module):
                 ignore_index=ignore_index,
                 thresh=ohem_thresh,
                 min_kept=ohem_min_kept,
+                normalize_by=ohem_normalize_by,
             )
         else:
             self.ce = nn.CrossEntropyLoss(
@@ -546,6 +556,7 @@ class FLAIRLosses:
             "ohem_enabled": bool(ohem.get("enabled", False)),
             "ohem_thresh": float(ohem.get("thresh", 0.7)),
             "ohem_min_kept": int(ohem.get("min_kept", 100000)),
+            "ohem_normalize_by": ohem.get("normalize_by", "all_pixels"),
         }
 
     @staticmethod

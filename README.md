@@ -15,6 +15,16 @@ Participate in obtaining more accurate maps for a more comprehensive description
 
 </div>
 
+## :new: Code update (v2)
+
+This version replaces the original FLAIR-HUB code. The main changes are:
+
+- **Configuration**: reorganized and validated YAML files, bands selected by name, and a complete `resolved_config.yaml` saved by every run and reused by zonal inference.
+- **Model**: configurable UPerNet decoder and auxiliary heads; modality fusion by gated residual, window cross-attention or aligned concatenation at selected pyramid levels (instead of concatenation and 1×1 convolution at every level).
+- **Training**: cross-entropy + Lovasz-Softmax with optional OHEM; step-based schedules with warmup and cosine decay; full-state recovery checkpoints; synchronized scale, crop and rotation augmentation, radiometric and spatial-resolution augmentation (instead of flips and 90° rotations).
+- **Classes**: label codes no longer need to be consecutive (e.g. 1, 5, 12, 40) and predictions are written with these codes. A class with weight 0 is removed from the model outputs, the loss and the metrics (instead of only cancelling its cross-entropy term).
+- **Zonal inference**: model, bands and normalization are read from the training run. Windows crossing the image border are completed by mirroring, and the optional `blending` averages neighbouring windows across their seams to avoid visible tile edges, without extra computation.
+
 <div style="border-width:1px; border-style:solid; border-color:#d2db8c; padding-left: 1em; padding-right: 1em; ">
 
 <h2 style="margin-top:5px;">:mag_right:Quicklinks</h2>
@@ -28,14 +38,14 @@ Participate in obtaining more accurate maps for a more comprehensive description
 
 - **Pre-trained models :** [Pretrained models](https://huggingface.co/collections/IGNF/flair-models-684035e78bd5bff99199ff87)
 
-- **Toy Datatset direct downlaod** [Dataset link](https://storage.gra.cloud.ovh.net/v1/AUTH_366279ce616242ebb14161b7991a8461/defi-ia/flair_hub/FLAIR-HUB_TOY_DATASET.zip)
+- **Toy dataset direct download :** [Dataset link](https://storage.gra.cloud.ovh.net/v1/AUTH_366279ce616242ebb14161b7991a8461/defi-ia/flair_hub/FLAIR-HUB_TOY_DATASET.zip)
 
 </div>
 <hr>
 
 ## Context and data
 
-This repository is built on top of the **FLAIR-HUB** dataset, the largest multi-sensor land cover dataset with very-high-resolution (20\:cm) annotations, covering 2528\:km² of France. It combines six aligned modalities: aerial imagery, Sentinel-1/2 time series, SPOT imagery, topographic data, and historical aerial images. Extensive benchmarks evaluate multimodal fusion and deep learning models (CNNs, transformers) for land cover or crop mapping and also explore multi-task learning. Key figures of the dataset are : <br>
+This repository is built on top of the **FLAIR-HUB** dataset, the largest multi-sensor land cover dataset with very-high-resolution (20 cm) annotations, covering 2,528 km² of France. It combines six aligned modalities: aerial imagery, Sentinel-1/2 time series, SPOT imagery, topographic data and historical aerial images. Key figures of the dataset are: <br>
 
 <center>
 <table style="width:95%;max-width:600px;">
@@ -54,11 +64,10 @@ This repository is built on top of the **FLAIR-HUB** dataset, the largest multi-
 </center>
 
 <hr>
-<br><br>
 
-## Model and training features
+## Model
 
-The model combines SMP/timm encoders with a configurable UPerNet decoder (768-channel pyramid and fusion layers in the aerial baselines) and a 256-channel auxiliary head. Training combines cross-entropy and Lovasz-Softmax, with optional online hard-example mining and per-modality auxiliary supervision. Synchronized geometric augmentation, native-value radiometry, sparse class-code mapping and full-state training recovery support single/multiple modalities and tasks.
+Mono-temporal modalities (aerial, SPOT, elevation) use timm/SMP encoders (e.g. Swin) with a UPerNet decoder. Temporal modalities (Sentinel-1/2) use U-TAE. Features of the other modalities are fused into the feature pyramid of the first active mono-temporal modality (aerial when enabled). Losses combine cross-entropy (optionally with online hard-example mining) and Lovasz-Softmax, with optional auxiliary losses per modality. One or several modalities and segmentation tasks can be enabled.
 
 ## Installation
 
@@ -72,367 +81,310 @@ $ conda create -n FLAIRHUB python=3.12 pip -y
 $ conda activate FLAIRHUB
 $ pip install torch==2.7.1 torchvision==0.22.1 --extra-index-url https://download.pytorch.org/whl/cu128
 ```
+
 3. Install flair-hub
 ```
 $ pip install -e .
 ```
 
 <hr>
-<br><br>
 
 ## Entry points :mag_right:
 
-flair-hub has two entry points:
-
-#### :file_folder: src/flair_hub --> used to train, infer models, calculate metrics, at the patch level. <br>
+#### :file_folder: src/flair_hub --> train, predict and compute metrics at the patch level. <br>
 ```
 $ flairhub --conf_folder /path/configs/train/
 ```
 
-#### :file_folder: src/flair_zonal_detection --> used to infer a pretrained model over larger areas. <br>
+#### :file_folder: src/flair_zonal_detection --> predict a trained model over larger areas. <br>
 ```
 $ flairhub_zonal --config /path/configs/config_zonal_detection.yaml
 ```
 
-
 <hr>
-<br><br>
 
 ## Configuration for flair-hub :page_facing_up:
 
-The pipeline accepts the four YAML files in [`configs/train`](configs/train), or a single resolved YAML file. Paths are resolved from the working directory; adapt the CSV entries to your dataset location.
+`--conf_folder` takes the folder of the four YAML files below ([`configs/train`](configs/train)), or a single YAML file. Relative paths are resolved from the working directory. Each run writes its full configuration to `resolved_config.yaml`.
 
-| File | Sections and purpose |
+| File | Content |
 |---|---|
-| `config_task.yaml` | `experiment`: CSVs and output paths; `execution`: training/prediction; `training`: duration, optimizer and scheduler; `hardware`, `checkpoints`, `logging`. |
-| `config_modalities.yaml` | `data.modalities`: enabled sensors, one-based band positions, normalization and auxiliary losses; `data.preprocessing`; `data.augmentation`. |
-| `config_models.yaml` | `model.monotemporal`: encoder, decoder and auxiliary head; `model.multitemporal`: temporal encoder; `model.fusion`: multimodal fusion. |
-| `config_supervision.yaml` | `segmentation_tasks`: enabled tasks, source class codes, class weights and OHEM settings. |
+| `config_task.yaml` | CSV and output paths, execution stages, training, hardware, checkpoints, logging |
+| `config_modalities.yaml` | modalities (bands, normalization, auxiliary loss), preprocessing, augmentation |
+| `config_models.yaml` | mono-temporal encoder/decoder, temporal model, fusion |
+| `config_supervision.yaml` | segmentation tasks, classes, class weights, loss |
 
-
-### config_task.yaml
-
-This file controls the experiment, execution stages, optimization and output management.
+#### config_task.yaml
 
 ```yaml
 experiment:
-  output_folder: ../results/ # Parent directory for experiment outputs.
-  name: test-flair-hub # Run name, used for its output directory, checkpoints and logs. Use a new name for an independent run.
-  train_csv: ../toy/TRAIN_FLAIR-INC_TOY.csv # Training table containing active input paths and annotation paths.
-  validation_csv: ../toy/VALID_FLAIR-INC_TOY.csv # Validation table used for monitoring and checkpoint selection.
-  test_csv: ../toy/TEST_FLAIR-INC_TOY.csv # Prediction/evaluation table; annotation columns may be absent for prediction without metrics.
-  metadata_folder: /FLAIR-HUB/GLOBAL_ALL_MTD/ # Global metadata directory, including acquisition dates for temporal inputs.
+  output_folder: ../results/ # parent directory of the run
+  name: test-flair-hub # run name: output directory, checkpoints and logs
+  train_csv: ../toy/TRAIN_FLAIR-INC_TOY.csv
+  validation_csv: ../toy/VALID_FLAIR-INC_TOY.csv
+  test_csv: ../toy/TEST_FLAIR-INC_TOY.csv # labels optional for prediction without metrics
+  metadata_folder: /FLAIR-HUB/GLOBAL_ALL_MTD/ # acquisition dates of temporal inputs
 
 execution:
-  train: true # Run training.
-  predict: true # Run prediction on the test table after training, or from the supplied checkpoint.
-  metrics_only: false # Compute metrics from saved prediction statistics without running the model.
-  write_prediction_files: false # Write patch prediction rasters in addition to evaluation statistics.
-  georeference_predictions: true # Preserve spatial metadata in prediction rasters.
+  train: true
+  predict: true # predict the test CSV after training, or from a checkpoint
+  metrics_only: false # compute metrics from saved predictions
+  write_prediction_files: false # write prediction rasters
+  georeference_predictions: true
 
 training:
-  duration:
-    unit: steps # Interpret the training budget as steps or epochs.
-    total: 90000 # Total training budget, including work already completed when resuming.
-  validation:
-    every: 7000 # Validation interval in the selected duration unit.
-  batch_size: 2 # Batch size per GPU/process.
-  seed: 2058167048 # Random seed used to initialize the run.
+  duration: {unit: steps, total: 90000} # unit: [steps, epochs]; total includes resumed steps
+  validation: {every: 7000}
+  batch_size: 2 # per GPU
+  seed: 2058167048
   optimizer:
-    name: adamw # Optimizer: adamw, adam or sgd.
-    learning_rate: 6.0e-05 # Configured learning rate, before scheduler adjustments.
-    weight_decay: 0.01 # Optimizer weight decay.
-    betas: [0.9, 0.999] # Adam/AdamW first- and second-moment coefficients.
+    name: adamw # [adamw, adam, sgd]
+    learning_rate: 0.00006
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
   scheduler:
-    name: cosine # cosine, one_cycle_lr, reduce_on_plateau, cycle_then_plateau or none.
-    warmup_steps: 9000 # Warmup length in optimizer steps for cosine, one-cycle and composite schedules.
-    warmup_ratio: 1.0e-06 # Initial/configured learning-rate ratio for cosine warmup.
-    minimum_lr_ratio: 1.0e-06 # Final/configured learning-rate ratio for cosine decay.
-    plateau_patience: 10 # Number of plateau scheduler checks tolerated without improvement.
+    name: cosine # [cosine, one_cycle_lr, reduce_on_plateau, cycle_then_plateau, none]
+    warmup_steps: 9000 # cosine, one_cycle_lr, cycle_then_plateau
+    warmup_ratio: 0.000001 # cosine: initial LR / configured LR
+    minimum_lr_ratio: 0.000001 # cosine: final LR / configured LR
+    plateau_patience: 10 # reduce_on_plateau, cycle_then_plateau
 
 hardware:
-  accelerator: gpu # Execution device selection: gpu, cpu or auto.
-  precision: 16-mixed # Numerical precision, e.g. 16-mixed, bf16-mixed or 32-true; select a mode supported by the hardware.
-  num_nodes: 1 # Number of distributed compute nodes.
-  gpus_per_node: 1 # Number of GPUs per node.
-  num_workers: 8 # Data-loading workers per process; zero loads data in the main process.
-  pin_memory: auto # Optional override; defaults to automatic selection from the execution device.
-  strategy: auto # Optional Lightning strategy override; selected automatically by default.
+  accelerator: gpu # [gpu, cpu, auto]
+  precision: 16-mixed # [16-mixed, bf16-mixed, 32-true]
+  num_nodes: 1
+  gpus_per_node: 1
+  num_workers: 8
+  pin_memory: auto # optional
+  strategy: auto # optional Lightning strategy
 
 checkpoints:
-  initialize_from: null # Optional checkpoint/weights path for initializing a new run.
-  reset_task_heads: false # Optional explicit reset of task output projections during initialization.
-  resume_from: null # null, a full checkpoint path, or auto to search the current run's recovery checkpoint.
+  initialize_from: null # [null, /path/to/checkpoint.ckpt, /path/to/weights.safetensors]
+  reset_task_heads: false # reinitialize the task output layers when initializing from a checkpoint
+  resume_from: null # [null, auto, /path/to/full_checkpoint.ckpt]; auto = recovery checkpoint of this run
   best:
-    monitor: val_miou # Validation metric used to select the best checkpoint, usually val_miou.
-    mode: max # Maximize (max) or minimize (min) the monitored metric.
-    weights_only: false # Save weights only; use false for a checkpoint that can restore full training state.
-    also_save_last: false # Also save the latest checkpoint through the best-checkpoint callback.
+    monitor: val_miou
+    mode: max
+    weights_only: false
+    also_save_last: false
   recovery:
-    enabled: true # Enable periodic full-state recovery checkpoints.
-    every_steps: 2000 # Recovery checkpoint interval in optimizer steps.
-    directory: recovery_checkpoints # Recovery directory relative to the run output directory.
-  early_stopping:
-    enabled: false # Enable early stopping based on the monitored validation metric.
-    patience: 20 # Number of validation checks without improvement before stopping.
+    enabled: true
+    every_steps: 2000
+    directory: recovery_checkpoints
+  early_stopping: {enabled: false, patience: 20}
 
 logging:
-  progress: true # Display training/prediction progress.
-  checkpoint_messages: true # Display checkpoint callback messages.
-  verbose_config: false # Print the detailed configuration.
-  copy_input_csv: true # Copy the input CSV tables into the experiment output directory.
+  progress: true
+  checkpoint_messages: true
+  verbose_config: false
+  copy_input_csv: true
 ```
 
-### config_modalities.yaml
+#### config_modalities.yaml
 
-`data.modalities` contains one entry per sensor: `AERIAL_RGBI`, `AERIAL-RLT_PAN`, `DEM_ELEV`, `SPOT_RGBI`, `SENTINEL2_TS`, `SENTINEL1-ASC_TS` and `SENTINEL1-DESC_TS`. The following fields apply to each entry.
+`data.modalities` has one entry per modality: `AERIAL_RGBI`, `AERIAL-RLT_PAN`, `DEM_ELEV`, `SPOT_RGBI`, `SENTINEL2_TS`, `SENTINEL1-ASC_TS`, `SENTINEL1-DESC_TS`.
 
 ```yaml
 data:
   modalities:
     AERIAL_RGBI:
-      enabled: true # Include this modality in the experiment.
-      input_band_order: [4, 2, 1] # Ordered source band positions, starting at 1. For temporal data, positions refer to bands within each date. DEM defaults to [1, 2].
+      enabled: true
+      band_names: {1: R, 2: G, 3: B, 4: NIR} # file band number -> band name
+      input_bands: [NIR, R, G] # network input order, by name
       normalization:
-        type: custom # custom for per-channel standardization, scaling for an affine transformation, or without.
-        mean: [123.675, 116.28, 103.53] # Per-channel statistics in the selected input order for custom normalization.
-        std: [58.395, 57.12, 57.375] # Per-channel statistics in the selected input order for custom normalization.
-        scale: 0.00392156862745098 # Optional scaling parameters: float32(image) * scale + offset. Aerial scale defaults to 1/255; other sensors require an explicit scale when selecting scaling.
-        offset: 0.0 # Optional scaling parameters: float32(image) * scale + offset. Aerial scale defaults to 1/255; other sensors require an explicit scale when selecting scaling.
-      auxiliary_loss:
-        enabled: true # Add supervision on this modality's auxiliary output during training.
-        weight: 0.4 # Contribution of the auxiliary loss.
-      dropout_probability: 0.0 # Probability of dropping this modality's contribution during training.
+        type: custom # [custom, scaling, without]
+        mean: {NIR: 123.675, R: 116.28, G: 103.53}
+        std: {NIR: 58.395, R: 57.12, G: 57.375}
+      auxiliary_loss: {enabled: true, weight: 0.4}
+      dropout_probability: 0.0 # probability of dropping the modality during training
 ```
 
-Preprocessing is configured under `data.preprocessing`:
+- Bands are selected by name (`band_names` + `input_bands`, `mean`/`std` keyed by name) or by position (`input_band_order: [4, 1, 2]`, `mean`/`std` as lists in input order). For temporal rasters, positions refer to the bands within each date.
+- Any number of bands can be used, including one (e.g. `band_names: {1: PAN}`). With 3 bands, the pretrained RGB filters are used as is; with another band count, they are adapted by timm.
+- `scaling` normalization computes `image * scale + offset` (`scale` and `offset` under `normalization`).
+- FLAIR-HUB aerial statistics (train split): mean `{R: 105.66, G: 111.36, B: 102.19, NIR: 106.83}`, std `{R: 52.40, G: 45.81, B: 44.61, NIR: 39.71}`.
+- `DEM_ELEV` files store DSM (band 1) and DTM (band 2). Normalization takes one value per network channel (see `elevation` below). Over all FLAIR-HUB patches: DSM mean 326.43 m, std 535.41 m; DSM − DTM mean 4.01 m, std 7.91 m.
+- At start-up, one line per network channel gives its source band, name and normalization.
 
 ```yaml
 data:
   preprocessing:
     sentinel2:
-      filter_clouds: true # Filter acquisitions using the cloud/snow masks.
-      maximum_cloud: 1 # Maximum accepted cloud-mask value at a pixel (0–100).
-      maximum_snow: 1 # Maximum accepted snow-mask value at a pixel (0–100).
-      maximum_covered_fraction: 0.05 # Maximum permitted fraction of pixels failing the cloud/snow thresholds for an acquisition.
-      temporal_average: false # false, monthly or semi-monthly aggregation of the retained acquisitions.
+      filter_clouds: true
+      maximum_cloud: 1 # [0-100]
+      maximum_snow: 1 # [0-100]
+      maximum_covered_fraction: 0.05 # maximum share of cloudy/snowy pixels in a kept date
+      temporal_average: false # [false, monthly, semi-monthly]
     sentinel1:
-      temporal_average: false # Same temporal aggregation choices for Sentinel-1.
+      temporal_average: false # [false, monthly, semi-monthly]
     elevation:
-      derive_elevation: true # Derive relative elevation from the selected DSM and DTM source bands.
-      stack_with_dsm: true # When deriving elevation, retain DSM alongside the relative elevation channel.
+      derive_elevation: true # DSM - DTM
+      stack_with_dsm: true # input [DSM, DSM - DTM] instead of [DSM - DTM]
 ```
 
-`data.augmentation.enabled` switches training augmentation on or off. Geometry is configured under `data.augmentation.geometry`:
+If no Sentinel-2 date passes the cloud filter, the five least cloudy dates are kept. If no date is available, a masked zero frame is used.
 
 ```yaml
 data:
   augmentation:
-    geometry:
-      scale_range: [0.5, 2.0] # Minimum and maximum random spatial scale factors.
-      cropping_reference_task: AERIAL_LABEL-COSIA # Annotation used to evaluate the dominant-class constraint during random cropping. Automatically set when only one task is active.
-      category_max_ratio: 0.75 # Maximum desired fraction of one class in the sampled crop; the sampler uses a bounded number of attempts.
-      horizontal_flip_probability: 0.0 # Probability of horizontal reflection.
-      vertical_flip_probability: 0.0 # Probability of vertical reflection.
-      rotation_probability: 0.5 # Probability of applying rotation.
-      rotation_degrees: [-90.0, 90.0] # Minimum and maximum rotation angle in degrees.
-```
+    enabled: true
+    geometry: # shared by all modalities and labels
+      scale_range: [0.5, 2.0]
+      cropping_reference_task: AERIAL_LABEL-COSIA # labels used to limit class dominance during random cropping
+      category_max_ratio: 0.75
+      horizontal_flip_probability: 0.0
+      vertical_flip_probability: 0.0
+      rotation_probability: 0.5
+      rotation_degrees: [-90.0, 90.0]
 
-If cloud filtering rejects every date, the implementation retries using only the snow criterion. If no date remains, a masked zero frame is supplied.
-
-Radiometry is configured separately under `data.augmentation.radiometry.<modality>`:
-
-```yaml
-data:
-  augmentation:
-    radiometry:
+    spatial_resolution: # simulated coarser GSD on the same pixel grid (inputs only)
       AERIAL_RGBI:
-        enabled: true # Enable radiometric augmentation; automatically set to false if the modality is inactive.
-        mode: hsv # hsv for three channels with values in [0, 255], or gain_offset for native sensor values. Defaults to HSV for three-band aerial input and gain/offset otherwise.
-        brightness_delta: 32 # HSV-mode brightness perturbation amplitude.
-        contrast_range: [0.5, 1.5] # HSV-mode contrast multiplier range.
-        saturation_range: [0.5, 1.5] # HSV-mode saturation multiplier range.
-        hue_delta: 18 # HSV-mode hue perturbation amplitude.
-        gain_range: [0.9, 1.1] # Gain/offset-mode per-band multiplier range.
-        offset_range: [0.0, 0.0] # Gain/offset-mode additive range in native sensor units.
+        enabled: false
+        probability: 0.8 # share of degraded samples
+        source_gsd: 0.20 # native GSD, in metres
+        target_gsd_range: [0.20, 1.00] # lower bound >= source_gsd
+        target_gsd_mean: 0.50 # centre of the truncated normal
+        target_gsd_std: 0.15
+        normal_weight: 0.70 # share of draws from the normal, the rest is uniform over target_gsd_range
+
+    radiometry: # per modality, never applied to labels
+      AERIAL_RGBI:
+        enabled: true
+        mode: hsv # [hsv, gain_offset]; hsv requires 3 bands in [0, 255]
+        brightness_delta: 32
+        contrast_range: [0.5, 1.5]
+        saturation_range: [0.5, 1.5]
+        hue_delta: 18
+      SPOT_RGBI:
+        enabled: false
+        mode: gain_offset
+        gain_range: [0.9, 1.1] # drawn per band
+        offset_range: [0.0, 0.0] # drawn per band, native units
+        shared_gain_range: [0.6, 1.4] # optional: one factor for all bands
 ```
 
-Geometry is synchronized across inputs and labels. Radiometry never modifies labels; gain/offset draws are shared across dates of a temporal series. Normalization follows augmentation.
+- `spatial_resolution` area-downsamples the input to a GSD drawn from a truncated normal mixed with a uniform, then restores it bilinearly to its pixel grid. It accepts `[C, H, W]` and `[T, C, H, W]` inputs.
+- `gain_offset` computes `value * gain * shared_gain + offset`; draws are shared across the dates of a time series.
+- `hsv` with a band count other than 3 switches to `gain_offset`, with a warning.
+- Normalization is applied after augmentation.
 
-### config_models.yaml
+#### config_models.yaml
 
 ```yaml
 model:
   monotemporal:
     encoder:
-      name: swin_large_patch4_window12_384.ms_in22k # SMP/timm encoder identifier.
-      weights: imagenet # imagenet for pretrained initialization, or null for random initialization.
-      drop_path_rate: 0.3 # Encoder stochastic-depth rate, applied by the flair_hub decoder construction path; ignored by the current smp path.
+      name: swin_large_patch4_window12_384.ms_in22k # timm/SMP encoder name
+      weights: imagenet # [imagenet, null]
+      drop_path_rate: 0.3 # stochastic depth; applied with provider flair_hub, ignored with smp
     decoder:
-      name: upernet # Decoder architecture, e.g. upernet, unet, unetplusplus or deeplabv3plus.
-      provider: flair_hub # flair_hub for the configurable UPerNet implementation, or smp for an SMP decoder.
+      name: upernet # e.g. [upernet, unet, unetplusplus, deeplabv3plus]
+      provider: flair_hub # [flair_hub, smp]; flair_hub provides upernet only
       upernet_flair_hub_params:
-        channels: 768 # Width of the UPerNet pooling/fusion layers.
-        pool_scales: [1, 2, 3, 6] # Spatial pyramid pooling output scales.
-        dropout: 0.1 # Decoder dropout probability.
-        norm: sync_batchnorm # sync_batchnorm, batchnorm or groupnorm.
-        align_corners: false # Corner alignment used for bilinear feature interpolation.
-    auxiliary_head:
-      channels: 256 # Width of the mono-temporal auxiliary heads.
-      dropout: 0.1 # Auxiliary head dropout probability.
-      norm: sync_batchnorm # Auxiliary head normalization, with the same choices as the decoder.
-```
+        channels: 768
+        pool_scales: [1, 2, 3, 6]
+        dropout: 0.1
+        norm: sync_batchnorm # [sync_batchnorm, batchnorm, groupnorm]
+        align_corners: false
+    auxiliary_head: # used by modalities with auxiliary_loss enabled
+      channels: 256
+      dropout: 0.1
+      norm: sync_batchnorm # [sync_batchnorm, batchnorm, groupnorm]
 
-Auxiliary heads are used only for modalities whose auxiliary loss is enabled. Mono-temporal auxiliary heads are available with either decoder provider.
-
-The temporal model is configured under `model.multitemporal`:
-
-```yaml
-model:
   multitemporal:
-    ref_date: 05-15 # Month-day reference (MM-DD) for acquisition-date offsets.
-    encoder_widths: [64, 64, 64, 128] # Channel widths of successive temporal encoder and decoder stages.
-    decoder_widths: [32, 32, 64, 128] # Channel widths of successive temporal encoder and decoder stages.
-    head_hidden_channels: [32, 19] # Hidden output-head widths; the final output count is derived from active tasks and classes.
-    str_conv_k: 3 # Kernel size, stride and padding of the spatial downsampling/upsampling blocks.
-    str_conv_s: 1 # Kernel size, stride and padding of the spatial downsampling/upsampling blocks.
-    str_conv_p: 1 # Kernel size, stride and padding of the spatial downsampling/upsampling blocks.
-    agg_mode: att_group # Temporal aggregation: att_group, att_mean or mean.
-    encoder_norm: group # Encoder normalization: group, batch or instance.
-    n_head: 16 # Number of temporal attention heads.
-    d_model: 256 # Attention embedding dimension.
-    d_k: 4 # Key/query dimension per attention head.
-    pad_value: 0 # Value identifying padded temporal frames.
-    padding_mode: reflect # Spatial convolution padding: reflect, zeros, replicate or circular.
+    ref_date: '05-15' # MM-DD
+    encoder_widths: [64, 64, 64, 128]
+    decoder_widths: [32, 32, 64, 128]
+    head_hidden_channels: [32, 19] # the output channel count is derived from the active classes
+    str_conv_k: 3
+    str_conv_s: 1
+    str_conv_p: 1
+    agg_mode: att_group # [att_group, att_mean, mean]
+    encoder_norm: group # [group, batch, instance]
+    n_head: 16
+    d_model: 256
+    d_k: 4
+    pad_value: 0
+    padding_mode: reflect # [zeros, reflect, replicate, circular]
+
+  fusion: # optional, values below are the defaults
+    feature_source: encoder # [encoder, decoder]
+    method: gated_residual # [aligned_concat, gated_residual, window_cross_attention]
+    levels: [1, 2, 3] # encoder stages 0-3 (/4, /8, /16, /32 for Swin)
+    gate_init: -2.0 # initial gate sigmoid(-2) = 0.12
+    attention_channels: 128 # window_cross_attention
+    attention_heads: 4 # window_cross_attention, divides attention_channels
+    window_size: 8 # window_cross_attention
 ```
 
-The optional `model.fusion` block controls multimodal fusion:
-
-```yaml
-model:
-  fusion:
-    feature_source: encoder # Fuse encoder or decoder features; defaults to encoder.
-    method: gated_residual # aligned_concat, gated_residual or window_cross_attention; defaults to gated_residual.
-    levels: [1, 2, 3] # Zero-based pyramid levels involved in fusion; defaults to [1, 2, 3].
-    gate_init: -2.0 # Initial residual gate parameter; defaults to -2.0.
-    attention_channels: 128 # Feature dimension for attention fusion; defaults to 128.
-    attention_heads: 4 # Number of spatial attention heads; defaults to 4. Must divide attention_channels.
-    window_size: 8 # Spatial attention window size; defaults to 8.
-```
-
-### config_supervision.yaml
-
-Each entry under `segmentation_tasks` describes a task, such as `AERIAL_LABEL-COSIA` or `ALL_LABEL-LPIS`.
+#### config_supervision.yaml
 
 ```yaml
 segmentation_tasks:
   AERIAL_LABEL-COSIA:
-    enabled: true # Include the segmentation task.
-    task_weight: 1.0 # Weight applied to the task's training loss. This does not change the equal-task averaging of validation mIoU.
-    label_band: 1 # One-based annotation band to read.
-    # Mapping from original raster codes to class names. Codes may contain gaps.
-    classes:
+    enabled: true
+    task_weight: 1.0 # weight of the task loss
+    label_band: 1
+    classes: # source code -> class name; codes may be non-consecutive
       0: building
       1: greenhouse
-      2: swimming pool
-      3: impervious surface
-      4: pervious surface
-      5: bare soil
-      6: water
-      7: snow
-      8: herbaceous vegetation
-      9: agricultural land
-      10: plowed land
-      11: vineyard
-      12: deciduous
-      13: coniferous
-      14: brushwood
-      15: clear cut
-      16: ligneous
-      17: mixed
+      ...
       18: undefined
     class_weights:
-      default: 1.0 # Default class weight.
-      # Per-code overrides; a zero weight excludes that class from model outputs and scoring.
-      exceptions:
-        15: 0.0
-        16: 0.0
-        17: 0.0
-        18: 0.0
-      # Per-modality class-weight overrides for auxiliary supervision.
-      per_modality_exceptions: {}
+      default: 1.0
+      exceptions: {15: 0.0, 16: 0.0, 17: 0.0, 18: 0.0} # weight 0 excludes the class
+      per_modality_exceptions: {} # e.g. {AERIAL_RGBI: {1: 2.0, 14: 0.5}}
     loss:
       ohem:
-        enabled: true # Apply online hard-example mining to cross-entropy.
-        threshold: 0.7 # Ground-truth probability threshold used for hard-pixel selection.
-        minimum_pixels: 100000 # Minimum-pixel setting used to derive the adaptive OHEM threshold.
-    nomenclature_version: null # Optional semantic version marker saved in checkpoint metadata alongside active codes and names.
+        enabled: true
+        threshold: 0.7
+        minimum_pixels: 100000
+        normalize_by: all_pixels # [all_pixels, valid_pixels]
+    nomenclature_version: null # optional, saved in checkpoints
 ```
 
-Main and auxiliary losses combine cross-entropy with Lovasz-Softmax. Pixels with unknown codes or excluded classes are ignored. Training and validation accept partial task annotations: each row must have at least one annotation, and every active task must have annotations in each split. Prediction can run without labels.
-
-Enable one or several modalities and segmentation tasks independently. A class with weight zero is excluded from supervision and model outputs. Source codes may be non-consecutive: the model uses internal consecutive indices and predictions restore the source codes. Unknown label codes are ignored. The reported mIoU is a macro average over active classes; multi-task checkpoint selection averages task mIoUs equally.
-
-`checkpoints.initialize_from` initializes a new run from pretrained weights; `checkpoints.resume_from` restores training state (`auto` searches the current run's recovery checkpoint). A changed nomenclature reinitializes the affected output projections during fine-tuning. `reset_task_heads: true` can explicitly reset them. Use a new experiment name for an independent run.
-
-`training.duration.total` is the total budget in steps or epochs, not an additional budget on resume. Batch size is per GPU. Pin memory and distributed strategy are selected automatically unless overridden.
-
-Geometric augmentation is shared across modalities and tasks. Radiometric augmentation is enabled per modality; inactive modalities are automatically disabled. Three-band aerial imagery uses HSV on values in [0, 255]; SPOT and other native sensor values use `gain_offset`. Normalization follows augmentation.
+- Classes with weight 0 and unknown codes are ignored in the loss, the outputs and the metrics. Predictions are written with the source codes.
+- mIoU is the macro average over active classes; with several tasks, the checkpoint metric is the mean of the task mIoUs.
+- Training and validation rows need at least one annotation; prediction can run without labels.
 
 ### Configuration for flair_zonal_detection :page_facing_up:
 
-See [`configs/config_zonal_detection.yaml`](configs/config_zonal_detection.yaml):
-
+[`configs/config_zonal_detection.yaml`](configs/config_zonal_detection.yaml):
 
 ```yaml
 training_artifacts:
-  resolved_config: /path/to/run/resolved_config.yaml # Saved training configuration defining model, inputs, preprocessing and tasks.
-  checkpoint: /path/to/run/checkpoints/best.ckpt # Trained weights matching that configuration.
+  resolved_config: /path/to/run/resolved_config.yaml # model, inputs, normalization and tasks of the training run
+  checkpoint: /path/to/run/checkpoints/best.ckpt
 
-inputs:
+inputs: # active modalities of the training run only
   AERIAL_RGBI:
-    raster: /path/to/aerial_mosaic.tif # Input mosaic or date-major temporal raster for an active modality.
-  SENTINEL2_TS: # Include only if this modality was active during training.
-    raster: /path/to/sentinel2_timeseries.tif
-    dates_file: /path/to/dates.txt # Temporal acquisition dates, one YYYYMMDD date per line.
-    cloud_mask_raster: /path/to/cloud_masks.tif # Sentinel-2 cloud/snow masks when cloud filtering is enabled.
+    raster: /path/to/aerial_mosaic.tif
+  SENTINEL2_TS:
+    raster: /path/to/sentinel2_timeseries.tif # all bands of each date stored consecutively
+    dates_file: /path/to/dates.txt # one YYYYMMDD date per line
+    cloud_mask_raster: /path/to/cloud_masks.tif # required with cloud filtering
 
 inference:
-  use_gpu: true # Request GPU execution when available.
-  precision: auto # auto inherits training precision; explicit choices include 32-true, 16-mixed and bf16-mixed.
-  batch_size: 1 # Number of windows predicted together.
-  num_workers: 0 # Number of loading workers; zero is suitable for Windows.
-  patch_size: 2048 # Width/height of the model input window in pixels of the finest active input grid.
-  margin: 512 # Border width removed from each prediction window before writing its central area; must be less than half the patch size.
-  output_resolution: 0.2 # Output pixel size in metres.
+  use_gpu: true
+  precision: auto # [auto, 32-true, 16-mixed, bf16-mixed]; auto = training precision
+  batch_size: 1
+  num_workers: 0
+  patch_size: 2048 # window size in pixels of the finest input grid
+  margin: 512 # border removed from each window, < patch_size / 2
+  blending: false # cross-fade neighbouring windows over margin / 4 pixels around seams
+  output_resolution: 0.2 # metres
 
 output:
-  folder: ./results/zonal # Destination directory.
-  name: aerial_prediction # Output name prefix.
-  type: argmax # argmax for original class codes, or class_prob for per-class probabilities encoded as uint8.
-  cloud_optimized_geotiff: true # Convert output rasters to cloud-optimized GeoTIFFs.
-  write_slicing_grid: false # Export the window grid for inspection.
+  folder: ./results/zonal
+  name: aerial_prediction
+  type: argmax # [argmax, class_prob]
+  cloud_optimized_geotiff: true
+  write_slicing_grid: false
 ```
 
-Normalization, band order and task definitions are inherited from the training configuration. Supply only active input modalities. Temporal inputs also require a `dates_file`, with one YYYYMMDD acquisition per line; Sentinel-2 cloud filtering additionally requires `cloud_mask_raster`. Temporal rasters store all bands of each date consecutively. The number of bands per date is inferred from raster bands and dates. Input grids must share a projected CRS in metres, with square north-up pixels.
+Input rasters must share a projected CRS in metres with square north-up pixels. Windows crossing the raster border are completed by mirroring.
 
 <hr>
-
-## Baseline results
-
-COSIA aerial IRC experiments on SET1–SET5, using Swin-Large and the UPerNet decoder with 768 channels. Results below are the recorded test metrics, in percent; each experiment uses its own split. They are not five repeated runs on the same test set.
-
-| Model | O.A. (%) | mIoU (%) | F-score (%) |
-|---|---:|---:|---:|
-| FLAIR-HUB_V2_COSIA_AERIAL_IRC_SET1 | 78.277 | 65.690 | 78.137 |
-| FLAIR-HUB_V2_COSIA_AERIAL_IRC_SET2 | 80.457 | 68.728 | 80.570 |
-| FLAIR-HUB_V2_COSIA_AERIAL_IRC_SET3 | 79.539 | 68.279 | 80.314 |
-| FLAIR-HUB_V2_COSIA_AERIAL_IRC_SET4 | 80.760 | 69.800 | 81.316 |
-| FLAIR-HUB_V2_COSIA_AERIAL_IRC_SET5 | 79.983 | 67.072 | 79.386 |
-| **Mean across splits** | **79.803** | **67.914** | **79.945** |
-
-mIoU is macro-averaged over the 15 active COSIA classes (codes 0–14); codes 15–18 are excluded. The summary is an unweighted mean of the five split scores, not a pooled confusion-matrix result. Training uses 90,000 steps, 18,000 warmup steps, AdamW at 6e-5 and OHEM with a 50,000-pixel minimum.
-
 
 ## Inference classes and colors
 
@@ -485,17 +437,18 @@ flair_LPIS =
 
 ```
 
+QGIS styles are provided in [`color-styles`](color-styles).
+
 
 ## 🔎 Filter dataset with the FLAIR-HUB Dataset Browser
 
-A small desktop GUI to browse and download subsets
-of the IGNF/FLAIR-HUB dataset from Hugging Face with filters for: Domain, Year, Modality or Data type.
+A small desktop GUI to browse and download subsets of the IGNF/FLAIR-HUB dataset from Hugging Face, with filters for domain, year, modality or data type.
 
 Requirements:
 
 - Python 3.9+
-- Tkinter (usually included; on Linux you may need: sudo apt-get install python3-tk)
-- Python packages: pip install `huggingface_hub`
+- Tkinter (usually included; on Linux you may need: `sudo apt-get install python3-tk`)
+- Python packages: `huggingface_hub`
 
 Run:
 1. Get the `flair-hub-HF-dl.py` file.
@@ -506,7 +459,7 @@ Run:
 
 
 ## Reference
-Cite the following article if you use the FLAIR #1 dataset:
+Cite the following article if you use the FLAIR-HUB dataset:
 
 ```bibtex
 @article{GARIOUD2026271,

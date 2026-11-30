@@ -2,6 +2,7 @@ from typing import Optional
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
 
 
+
 @rank_zero_only
 def print_recap(config: dict,
                 dict_train: Optional[dict] = None,
@@ -55,6 +56,14 @@ def print_recap(config: dict,
                 f"{modality.get('input_band_order', 'derived')}, "
                 f"normalization {modality['normalization']['type']}"
             )
+            norm_cfg = modality["normalization"]
+            order = modality.get("input_band_order", [])
+            if norm_cfg["type"] == "custom" and len(order) == len(norm_cfg.get("mean", [])):
+                # Names only come from the user's band_names declaration.
+                labels = {int(k): v for k, v in (modality.get("band_names") or {}).items()}
+                for channel, (band, mean, std) in enumerate(zip(order, norm_cfg["mean"], norm_cfg["std"])):
+                    label = f" ({labels[int(band)]})" if int(band) in labels else ""
+                    print(f"    channel {channel} <- band {band}{label}: mean {mean:g}, std {std:g}")
         print(f"- active outputs          : {', '.join(config.get('labels', []))}")
         print(
             f"- augmentations           : "

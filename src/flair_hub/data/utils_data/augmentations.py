@@ -1,51 +1,7 @@
 import hashlib
 
 import numpy as np
-import torch
 import cv2
-from torch.nn import functional as F
-
-
-def _resize_spatial_numpy(
-    x: np.ndarray,
-    new_h: int,
-    new_w: int,
-    is_label: bool = False,
-) -> np.ndarray:
-    """
-    Resize spatial dimensions of an array.
-
-    Supported shapes:
-        [C, H, W]
-        [T, C, H, W]
-
-    Images are resized with bilinear interpolation.
-    Labels are resized with nearest-neighbor interpolation.
-    """
-    original_dtype = x.dtype
-
-    if x.ndim == 3:
-        xt = torch.from_numpy(x).unsqueeze(0).float()
-
-    elif x.ndim == 4:
-        xt = torch.from_numpy(x).float()
-
-    else:
-        return x
-
-    if is_label:
-        yt = F.interpolate(xt,size=(new_h, new_w),mode="nearest",
-                           )
-    else:
-        yt = F.interpolate(xt,size=(new_h, new_w),mode="bilinear",align_corners=False,
-                           )
-
-    if x.ndim == 3:
-        y = yt.squeeze(0).numpy()
-    else:
-        y = yt.numpy()
-
-    return y.astype(original_dtype, copy=False)
 
 
 def _pad_to_size_numpy(
@@ -137,251 +93,6 @@ def _vflip_numpy(x: np.ndarray) -> np.ndarray:
     return x
 
 
-def _rot90_numpy(x: np.ndarray, k: int) -> np.ndarray:
-    """
-    Rotate spatial dimensions by k * 90 degrees.
-
-    Supported shapes:
-        [C, H, W]
-        [T, C, H, W]
-    """
-    if k == 0:
-        return x
-
-    if x.ndim == 3:
-        return np.rot90(x, k=k, axes=(1, 2)).copy()
-
-    if x.ndim == 4:
-        return np.rot90(x, k=k, axes=(2, 3)).copy()
-
-    return x
-
-
-def _normalized_radiometric_jitter_numpy(
-    x: np.ndarray,
-    rng: np.random.Generator,
-    gain_range: tuple[float, float] = (0.85, 1.15),
-    gain_prob: float = 0.7,
-    offset_range: tuple[float, float] = (-0.10, 0.10),
-    offset_prob: float = 0.5,
-    noise_std_range: tuple[float, float] = (0.0, 0.04),
-    noise_prob: float = 0.3,
-) -> np.ndarray:
-    """
-    Apply mild radiometric jitter to already-normalized imagery.
-
-    Supported shapes:
-        [C, H, W]
-        [T, C, H, W]
-
-    Gain and offset are sampled per channel and shared spatially. Noise is
-    sampled per pixel. The operation is intentionally not clipped because
-    custom-normalized tensors can legitimately exceed a fixed value range.
-    """
-    if x.ndim not in (3, 4):
-        return x
-
-    original_dtype = x.dtype
-    y = x.astype(np.float32, copy=True)
-
-    if x.ndim == 3:
-        channel_shape = (x.shape[0], 1, 1)
-    else:
-        channel_shape = (1, x.shape[1], 1, 1)
-
-    if rng.random() < gain_prob:
-        gain = rng.uniform(
-            gain_range[0],
-            gain_range[1],
-            size=channel_shape,
-        ).astype(np.float32)
-        y *= gain
-
-    if rng.random() < offset_prob:
-        offset = rng.uniform(
-            offset_range[0],
-            offset_range[1],
-            size=channel_shape,
-        ).astype(np.float32)
-        y += offset
-
-    if rng.random() < noise_prob:
-        noise_std = rng.uniform(noise_std_range[0], noise_std_range[1])
-        noise = rng.normal(0.0, noise_std, size=y.shape).astype(np.float32)
-        y += noise
-
-    return y.astype(original_dtype, copy=False)
-
-
-def apply_normalized_radiometric_jitter_numpy(
-    batch: dict,
-    input_keys: list[str],
-    radiometric_keys: tuple[str, ...] = (
-        "AERIAL_RGBI",
-        "AERIAL-RLT_PAN",
-        "SPOT_RGBI",
-    ),
-    rng: np.random.Generator | None = None,
-) -> dict:
-    """
-    Apply normalized-domain radiometric jitter to optical inputs only.
-    """
-    if rng is None:
-        rng = np.random.default_rng()
-
-    enabled_radiometric_keys = set(input_keys).intersection(radiometric_keys)
-
-    for key in enabled_radiometric_keys:
-        if (
-            key in batch
-            and isinstance(batch[key], np.ndarray)
-            and batch[key].ndim in (3, 4)
-        ):
-            batch[key] = _normalized_radiometric_jitter_numpy(batch[key], rng)
-
-    return batch
-
-
-def apply_scale_crop_flip_rotate_numpy(
-    batch: dict,
-    input_keys: list[str],
-    label_keys: list[str],
-    scale_range: tuple[float, float] = (0.8, 1.5),
-    hflip_prob: float = 0.5,
-    vflip_prob: float = 0.5,
-    rot90_prob: float = 0.5,
-    rng: np.random.Generator | None = None,
-) -> dict:
-    """
-    Apply geometric augmentations while preserving each array's original spatial size.
-
-    Supported input shapes:
-        [C, H, W]
-        [T, C, H, W]
-
-    Shared random parameters are used across all spatial inputs and labels:
-        - same scale factor
-        - same relative crop position
-        - same horizontal flip decision
-        - same vertical flip decision
-        - same 90-degree rotation decision
-
-    This keeps modalities spatially aligned while allowing each modality to keep
-    its own native patch size, e.g. 512x512 for aerial imagery and 10x10 for
-    Sentinel data.
-    """
-    if rng is None:
-        rng = np.random.default_rng()
-
-    label_key_set = set(label_keys)
-
-    spatial_keys = [
-        key
-        for key in input_keys + label_keys
-        if (
-            key in batch
-            and isinstance(batch[key], np.ndarray)
-            and batch[key].ndim in (3, 4)
-        )
-    ]
-
-    if not spatial_keys:
-        return batch
-
-    original_sizes = {
-        key: batch[key].shape[-2:]
-        for key in spatial_keys
-    }
-
-    scale = rng.uniform(scale_range[0], scale_range[1])
-
-    crop_y_rel = rng.random()
-    crop_x_rel = rng.random()
-
-    do_hflip = rng.random() < hflip_prob
-    do_vflip = rng.random() < vflip_prob
-    do_rot90 = rng.random() < rot90_prob
-    k_rot = int(rng.integers(1, 4)) if do_rot90 else 0
-
-    for key in spatial_keys:
-
-        orig_h, orig_w = original_sizes[key]
-
-        new_h = max(1, int(round(orig_h * scale)))
-        new_w = max(1, int(round(orig_w * scale)))
-
-        batch[key] = _resize_spatial_numpy(
-            batch[key],
-            new_h=new_h,
-            new_w=new_w,
-            is_label=key in label_key_set,
-        )
-
-        batch[key] = _pad_to_size_numpy(
-            batch[key],
-            target_h=orig_h,
-            target_w=orig_w,
-            pad_value=-100 if key in label_key_set else 0,
-        )
-
-        current_h, current_w = batch[key].shape[-2:]
-        max_y0 = current_h - orig_h
-        max_x0 = current_w - orig_w
-
-        y0 = int(round(crop_y_rel * max_y0)) if max_y0 > 0 else 0
-        x0 = int(round(crop_x_rel * max_x0)) if max_x0 > 0 else 0
-
-        batch[key] = _crop_spatial_numpy(
-            batch[key],
-            y0=y0,
-            x0=x0,
-            crop_h=orig_h,
-            crop_w=orig_w,
-        )
-
-    if do_hflip:
-        for key in spatial_keys:
-            batch[key] = _hflip_numpy(batch[key])
-
-    if do_vflip:
-        for key in spatial_keys:
-            batch[key] = _vflip_numpy(batch[key])
-
-    if do_rot90:
-        for key in spatial_keys:
-            batch[key] = _rot90_numpy(batch[key], k=k_rot)
-
-    return batch
-
-
-def apply_numpy_augmentations(
-    batch: dict,
-    input_keys: list[str],
-    label_keys: list[str],
-) -> dict:
-    """
-    Apply the default NumPy/PyTorch augmentation pipeline.
-    """
-    rng = np.random.default_rng()
-
-    batch = apply_scale_crop_flip_rotate_numpy(
-        batch,
-        input_keys=input_keys,
-        label_keys=label_keys,
-        scale_range=(1.0, 1.75),
-        hflip_prob=0.5,
-        vflip_prob=0.5,
-        rot90_prob=0.5,
-        rng=rng,
-    )
-
-    return apply_normalized_radiometric_jitter_numpy(
-        batch,
-        input_keys=input_keys,
-        rng=rng,
-    )
-
-
 def _production_crop_bbox(
     image: np.ndarray,
     crop_size: tuple[int, int],
@@ -397,31 +108,6 @@ def _production_crop_bbox(
     return y0, x0, min(crop_h, height), min(crop_w, width)
 
 
-def _production_random_crop(
-    image: np.ndarray,
-    label: np.ndarray,
-    crop_size: tuple[int, int],
-    cat_max_ratio: float,
-    ignore_index: int,
-    rng,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Crop with a ten-attempt dominant-class constraint."""
-    crop_bbox = _production_random_crop_bbox(
-        image,
-        label,
-        crop_size,
-        cat_max_ratio,
-        ignore_index,
-        rng,
-    )
-
-    y0, x0, crop_h, crop_w = crop_bbox
-    return (
-        image[..., y0:y0 + crop_h, x0:x0 + crop_w],
-        label[..., y0:y0 + crop_h, x0:x0 + crop_w],
-    )
-
-
 def _production_random_crop_bbox(
     image: np.ndarray,
     label: np.ndarray,
@@ -430,12 +116,10 @@ def _production_random_crop_bbox(
     ignore_index: int,
     rng,
 ) -> tuple[int, int, int, int]:
-    """Sample a bounding box subject to a dominant-class constraint.
+    """Sample a crop whose dominant class stays below ``cat_max_ratio``.
 
-    The sampler draws an initial crop and, after every
-    rejected attempt, samples the candidate for the next iteration. If all ten
-    checked candidates are rejected, the final newly sampled candidate is used
-    without another class-ratio check. The final candidate is returned if no candidate satisfies the constraint.
+    Up to ten candidates are checked; if all are rejected, a last candidate is
+    drawn and returned without checking.
     """
     crop_bbox = _production_crop_bbox(image, crop_size, rng)
     for _ in range(10):
@@ -458,7 +142,7 @@ def _production_convert(
     alpha: float = 1.0,
     beta: float = 0.0,
 ) -> np.ndarray:
-    """Match the uint8 clipping used by the bundled PhotoMetricDistortion."""
+    """Return ``image * alpha + beta`` clipped to [0, 255] as uint8."""
     converted = image.astype(np.float32) * alpha + beta
     return np.clip(converted, 0, 255).astype(np.uint8)
 
@@ -520,7 +204,7 @@ def _production_resize(
     *,
     is_label: bool,
 ) -> np.ndarray:
-    """Resize CHW data with the OpenCV interpolation used by MMCV."""
+    """Resize CHW data: nearest neighbour for labels, bilinear otherwise."""
     interpolation = cv2.INTER_NEAREST if is_label else cv2.INTER_LINEAR
     leading_shape = array.shape[:-2]
     planes = array.reshape((-1, *array.shape[-2:]))
@@ -543,7 +227,7 @@ def _production_rotate(
     *,
     is_label: bool,
 ) -> np.ndarray:
-    """Rotate without expanding bounds, matching MMCV ``auto_bound=False``."""
+    """Rotate about the centre without expanding bounds (borders: 0, labels: -100)."""
     height, width = array.shape[-2:]
     center = ((width - 1) * 0.5, (height - 1) * 0.5)
     matrix = cv2.getRotationMatrix2D(center, -angle, 1.0)
@@ -576,11 +260,16 @@ def _apply_production_radiometry(
     rng,
 ) -> np.ndarray:
     """Apply radiometry with channel positions interpreted as pseudo-RGB."""
-    if radiometry.get("mode", "hsv") == "gain_offset":
+    mode = radiometry.get("mode", "hsv")
+    if mode == "gain_offset":
         channels = value.shape[0] if value.ndim == 3 else value.shape[1]
         shape = (channels, 1, 1) if value.ndim == 3 else (1, channels, 1, 1)
         gain = rng.uniform(*radiometry.get("gain_range", [0.9, 1.1]), size=shape)
         offset = rng.uniform(*radiometry.get("offset_range", [0.0, 0.0]), size=shape)
+        shared_gain_range = radiometry.get("shared_gain_range")
+        if shared_gain_range is not None:
+            # One factor for every band and date: brightness/contrast, band ratios unchanged.
+            gain = gain * float(rng.uniform(*shared_gain_range))
         return (value.astype(np.float32) * gain + offset).astype(np.float32)
     if not np.isfinite(value).all() or value.min() < 0 or value.max() > 255:
         raise ValueError(
@@ -605,13 +294,7 @@ def _apply_production_radiometry(
 
 
 def _fork_rng_without_advancing(rng, namespace: str) -> np.random.RandomState:
-    """Derive a stable modality RNG without perturbing the shared geometry RNG.
-
-    Extra modalities did not exist in the historical aerial recipe. Giving
-    each one a deterministic stream derived from the current worker RNG state
-    prevents enabling an extra radiometric transform from changing the aerial
-    transform, the shared rotation, or every subsequent training sample.
-    """
+    """Derive a deterministic per-modality RNG without advancing ``rng``."""
     digest = hashlib.sha256(namespace.encode("utf-8"))
     if hasattr(rng, "get_state"):
         state = rng.get_state()
@@ -629,6 +312,83 @@ def _fork_rng_without_advancing(rng, namespace: str) -> np.random.RandomState:
     return np.random.RandomState(seed)
 
 
+def apply_spatial_resolution_augmentation(
+    array: np.ndarray,
+    settings: dict,
+    *,
+    rng=None,
+) -> np.ndarray:
+    """Degrade effective spatial detail without changing the pixel grid.
+
+    Supports [C, H, W] and [T, C, H, W]. One target GSD is sampled
+    per call and shared across all bands and temporal frames. Labels must
+    never be passed to this function.
+    """
+    if rng is None:
+        rng = np.random
+    if array.ndim not in (3, 4):
+        return array
+
+    probability = float(settings.get("probability", 1.0))
+    if not 0.0 <= probability <= 1.0:
+        raise ValueError("spatial_resolution.probability must be in [0, 1]")
+    if float(rng.random()) >= probability:
+        return array
+
+    source = float(settings.get("source_gsd", 0.20))
+    low, high = map(float, settings.get("target_gsd_range", [0.20, 0.80]))
+    mean = float(settings.get("target_gsd_mean", 0.50))
+    std = float(settings.get("target_gsd_std", 0.15))
+    weight = float(settings.get("normal_weight", 0.70))
+    distribution = settings.get("distribution", "normal_uniform_mixture")
+    if source <= 0 or low <= 0 or high < low or low < source:
+        raise ValueError("GSD bounds must satisfy 0 < source_gsd <= low <= high")
+    if not 0 <= weight <= 1 or std <= 0:
+        raise ValueError("normal_weight must be in [0,1] and std > 0")
+    if distribution != "normal_uniform_mixture":
+        raise ValueError(f"Unsupported spatial_resolution distribution: {distribution}")
+
+    if float(rng.random()) < weight:
+        # Rejection sampling gives an actual truncated normal (not clipped tails).
+        for _ in range(10000):
+            candidate = float(rng.normal(mean, std))
+            if low <= candidate <= high:
+                target = candidate
+                break
+        else:
+            raise ValueError("Cannot sample truncated normal: check mean/std/range")
+    else:
+        target = float(rng.uniform(low, high))
+
+    h, w = array.shape[-2:]
+    new_h = max(1, min(h, int(round(h * source / target))))
+    new_w = max(1, min(w, int(round(w * source / target))))
+    if (new_h, new_w) == (h, w):
+        return array
+
+    if settings.get("downsampling", "area") != "area":
+        raise ValueError("Only area downsampling is supported")
+    if settings.get("upsampling", "bilinear") != "bilinear":
+        raise ValueError("Only bilinear upsampling is supported")
+
+    original_dtype = array.dtype
+    planes = array.reshape(-1, h, w)
+    result = []
+    for plane in planes:
+        reduced = cv2.resize(
+            plane.astype(np.float32), (new_w, new_h), interpolation=cv2.INTER_AREA
+        )
+        restored = cv2.resize(
+            reduced, (w, h), interpolation=cv2.INTER_LINEAR
+        )
+        result.append(restored)
+    output = np.stack(result, axis=0).reshape(array.shape)
+    if np.issubdtype(original_dtype, np.integer):
+        info = np.iinfo(original_dtype)
+        output = np.clip(np.rint(output), info.min, info.max)
+    return output.astype(original_dtype, copy=False)
+
+
 def apply_configured_augmentations(
     batch: dict,
     input_keys: list[str],
@@ -637,14 +397,12 @@ def apply_configured_augmentations(
     *,
     rng=None,
 ) -> dict:
-    """Apply an explicit, synchronized augmentation configuration.
+    """Apply the configured augmentations to inputs and labels.
 
-    Geometry is sampled once and transferred through relative crop positions,
-    so modalities can retain different native resolutions. The same transform
-    is applied to every temporal frame and every segmentation task. The default
-    aerial recipe uses a synchronized random sequence;
-    extra modalities extend that transform without perturbing it. Radiometry is
-    opt-in per modality and never touches labels.
+    Geometry is sampled once and applied through relative crop positions, so
+    modalities keep their native resolutions. The same transform is applied to
+    every temporal frame and every segmentation task. Radiometry is set per
+    modality and never applied to labels.
     """
     if rng is None:
         rng = np.random
@@ -659,6 +417,17 @@ def apply_configured_augmentations(
     ]
     if not spatial_keys:
         return batch
+
+    # Separate random stream: does not change the geometry/radiometry draws.
+    for key, settings in config.get("spatial_resolution", {}).items():
+        if not settings.get("enabled", False) or key not in batch:
+            continue
+        if key in label_set:
+            raise ValueError(f"Spatial resolution must not be applied to label {key}")
+        modality_rng = _fork_rng_without_advancing(rng, f"spatial_resolution:{key}")
+        batch[key] = apply_spatial_resolution_augmentation(
+            batch[key], settings, rng=modality_rng
+        )
 
     original_sizes = {key: batch[key].shape[-2:] for key in spatial_keys}
     scale_low, scale_high = geometry.get("scale_range", [1.0, 1.0])
@@ -765,90 +534,6 @@ def apply_configured_augmentations(
         for key in spatial_keys:
             batch[key] = _production_rotate(
                 batch[key], angle, is_label=key in label_set
-            )
-    return batch
-
-
-def apply_aerial_production_augmentations(
-    batch: dict,
-    input_keys: list[str],
-    label_keys: list[str],
-    *,
-    rng=None,
-) -> dict:
-    """Apply the geometric and photometric production training pipeline.
-
-    The final Normalize and Pad operations intentionally remain in the dataset:
-    the source pipeline normalizes first and pads normalized images with zero.
-    """
-    if rng is None:
-        rng = np.random
-
-    if len(input_keys) != 1 or len(label_keys) != 1:
-        raise ValueError(
-            "The aerial production augmentation profile supports the single-aerial, "
-            "single-COSIA-task workflow only"
-        )
-
-    image_key = input_keys[0]
-    label_key = label_keys[0]
-    image = batch[image_key]
-    label = batch[label_key]
-
-    scale = float(rng.uniform(0.5, 2.0))
-    height, width = image.shape[-2:]
-    new_h = max(1, int(height * scale))
-    new_w = max(1, int(width * scale))
-    image = _production_resize(
-        image, new_h, new_w, is_label=False
-    )
-    label = _production_resize(
-        label, new_h, new_w, is_label=True
-    )
-
-    image, label = _production_random_crop(
-        image,
-        label,
-        crop_size=(512, 512),
-        cat_max_ratio=0.75,
-        ignore_index=-100,
-        rng=rng,
-    )
-
-
-    if float(rng.random()) < 0.5:
-        image, label = _hflip_numpy(image), _hflip_numpy(label)
-        image, label = _hflip_numpy(image), _hflip_numpy(label)
-
-    image = _production_photometric_distortion(image, rng)
-
-    rotate = float(rng.random()) < 0.5
-    angle = float(rng.uniform(-90.0, 90.0))
-    if rotate:
-        image = _production_rotate(image, angle, is_label=False)
-        label = _production_rotate(label, angle, is_label=True)
-
-    batch[image_key] = image
-    batch[label_key] = label
-    return batch
-
-
-def pad_aerial_production_sample(
-    batch: dict,
-    input_keys: list[str],
-    label_keys: list[str],
-    size: tuple[int, int] = (512, 512),
-) -> dict:
-    """Pad after normalization with image value 0 and label value -100."""
-    for key in input_keys:
-        if key in batch:
-            batch[key] = _pad_to_size_numpy(
-                batch[key], size[0], size[1], pad_value=0
-            )
-    for key in label_keys:
-        if key in batch:
-            batch[key] = _pad_to_size_numpy(
-                batch[key], size[0], size[1], pad_value=-100
             )
     return batch
 

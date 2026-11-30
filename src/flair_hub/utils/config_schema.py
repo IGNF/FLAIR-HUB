@@ -1,9 +1,7 @@
-"""Public configuration schema and compiler for FLAIR-HUB V2.
+"""Configuration schema and compiler for FLAIR-HUB V2.
 
-The YAML files expose stable, explicit concepts to users.  The compiler keeps
-the existing model/training implementation isolated behind its historical
-runtime dictionary, so configuration cleanup does not change checkpoint
-semantics.
+The user YAML files are validated, completed with defaults, then compiled into
+the runtime dictionary used by the model and training code.
 """
 
 from __future__ import annotations
@@ -45,6 +43,44 @@ def _probability(value: Any, location: str) -> float:
     return value
 
 
+def _resolve_band_names(modality: str, cfg: dict) -> None:
+    """Named bands: ``band_names`` describes the file, ``input_bands`` the network input.
+
+    ``band_names: {1: R, 2: G, 3: B, 4: NIR}`` is the only place holding file band
+    numbers (positions within each date for temporal rasters). ``input_bands`` lists
+    names in network-input order and is turned into ``input_band_order``. If the file
+    layout changes, only ``band_names`` changes.
+    """
+    location = f"data.modalities.{modality}"
+    if "band_names" not in cfg:
+        if "input_bands" in cfg:
+            raise ValueError(f"{location}.input_bands requires band_names")
+        return
+    raw = cfg["band_names"]
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{location}.band_names must map band numbers to names, e.g. {{1: R}}")
+    names: dict[int, str] = {}
+    for band, name in raw.items():
+        if isinstance(band, bool) or int(band) != band or int(band) <= 0:
+            raise ValueError(f"{location}.band_names keys must be positive band numbers")
+        names[int(band)] = str(name)
+    if len(set(names.values())) != len(names):
+        raise ValueError(f"{location}.band_names contains duplicate names")
+    selected = cfg.get("input_bands")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError(f"{location}.input_bands must list band names, e.g. [NIR, R, G]")
+    by_name = {name: band for band, name in names.items()}
+    unknown = [str(name) for name in selected if str(name) not in by_name]
+    if unknown:
+        raise ValueError(f"{location}.input_bands has names missing from band_names: {unknown}")
+    order = [by_name[str(name)] for name in selected]
+    if "input_band_order" in cfg and [int(v) for v in cfg["input_band_order"]] != order:
+        raise ValueError(f"{location}: give input_bands or input_band_order, not both")
+    cfg["band_names"] = names
+    cfg["input_bands"] = [str(name) for name in selected]
+    cfg["input_band_order"] = order
+
+
 def _validate_band_order(modality: str, cfg: dict) -> None:
     if modality == "DEM_ELEV":
         cfg.setdefault("input_band_order", [1, 2])
@@ -61,6 +97,33 @@ def _validate_band_order(modality: str, cfg: dict) -> None:
         raise ValueError(
             f"data.modalities.{modality}.input_band_order cannot contain duplicates"
         )
+
+
+def _per_band_normalization(modality: str, cfg: dict, mean: Any, std: Any,
+                            preprocessing: dict) -> tuple[list, list]:
+    """Turn ``{band: value}`` mean/std mappings into lists in input_band_order."""
+    location = f"data.modalities.{modality}.normalization"
+    if not (isinstance(mean, dict) and isinstance(std, dict)):
+        raise ValueError(f"{location}: mean and std must both be lists or both be per-band mappings")
+    if modality == "DEM_ELEV" and preprocessing.get("elevation", {}).get("derive_elevation", False):
+        raise ValueError(f"{location}: derived elevation channels are not raster bands; use lists")
+    order = [int(band) for band in cfg["input_band_order"]]
+    by_name = {name: band for band, name in cfg.get("band_names", {}).items()}
+
+    def band_key(key: Any) -> int:
+        if isinstance(key, str) and not key.isdigit():
+            if key not in by_name:
+                raise ValueError(f"{location}: band name {key!r} is not in band_names")
+            return by_name[key]
+        return int(key)
+
+    mean = {band_key(band): float(value) for band, value in mean.items()}
+    std = {band_key(band): float(value) for band, value in std.items()}
+    missing = [cfg.get("band_names", {}).get(band, band) for band in order
+               if band not in mean or band not in std]
+    if missing:
+        raise ValueError(f"{location}: no mean/std given for input bands {missing}")
+    return [mean[band] for band in order], [std[band] for band in order]
 
 
 def _normalization_channel_count(modality: str, cfg: dict, preprocessing: dict) -> int:
@@ -383,6 +446,7 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
         active_modalities.append(modality)
         if modality not in MONOTEMPORAL_MODALITIES | TEMPORAL_MODALITIES:
             raise ValueError(f"Unsupported modality: {modality}")
+        _resolve_band_names(modality, modality_cfg)
         _validate_band_order(modality, modality_cfg)
         if modality == "DEM_ELEV" and preprocessing.get("elevation", {}).get("derive_elevation", False):
             if len(modality_cfg["input_band_order"]) != 2:
@@ -415,10 +479,22 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
             std = _require(
                 normalization, "std", f"data.modalities.{modality}.normalization"
             )
+            # Per-band form: {band_number: value}. Values follow their band whatever
+            # input_band_order is, then are stored as lists in input order.
+            if isinstance(mean, dict) or isinstance(std, dict):
+                mean, std = _per_band_normalization(modality, modality_cfg, mean, std, preprocessing)
+                normalization["mean"], normalization["std"] = mean, std
             if len(mean) != count or len(std) != count:
+                elevation = preprocessing.get("elevation", {})
+                if modality == "DEM_ELEV" and elevation.get("derive_elevation", False):
+                    order = ("[DSM, DSM - DTM] (derive_elevation with stack_with_dsm)"
+                             if elevation.get("stack_with_dsm", False)
+                             else "[DSM - DTM] (derive_elevation without stack_with_dsm)")
+                else:
+                    order = "input_band_order"
                 raise ValueError(
                     f"{modality}: normalization mean/std must have {count} values, "
-                    "in exactly the same order as input_band_order"
+                    f"in exactly the same order as {order}"
                 )
             if any(float(value) == 0 for value in std):
                 raise ValueError(f"{modality}: normalization std values must be non-zero")
@@ -426,8 +502,28 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("At least one data modality must be enabled")
 
     augmentation = data.setdefault("augmentation", {})
+    if "degradation" in augmentation:
+        raise ValueError(
+            "data.augmentation.degradation was removed; use data.augmentation.spatial_resolution"
+        )
+    unknown = set(augmentation) - {"enabled", "geometry", "spatial_resolution", "radiometry"}
+    if unknown:
+        raise ValueError(f"data.augmentation has unknown keys {sorted(unknown)}")
     augmentation["enabled"] = bool(augmentation.get("enabled", False))
     geometry = augmentation.setdefault("geometry", {})
+    removed_geometry = {"scale_distribution", "antialias", "psf_sigma", "rotation_mode"}
+    if removed_geometry & set(geometry):
+        raise ValueError(
+            f"data.augmentation.geometry: {sorted(removed_geometry & set(geometry))} were removed; "
+            "use data.augmentation.spatial_resolution for resolution robustness"
+        )
+    unknown = set(geometry) - {
+        "scale_range", "category_max_ratio", "horizontal_flip_probability",
+        "vertical_flip_probability", "rotation_probability", "rotation_degrees",
+        "cropping_reference_task", "crop_reference_task", "crop_size",
+    }
+    if unknown:
+        raise ValueError(f"data.augmentation.geometry has unknown keys {sorted(unknown)}")
     geometry.setdefault("scale_range", [1.0, 1.0])
     geometry.setdefault("category_max_ratio", 1.0)
     geometry.setdefault("horizontal_flip_probability", 0.0)
@@ -474,10 +570,11 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if mode not in {"hsv", "gain_offset"}:
             raise ValueError(f"{modality}: radiometry.mode must be hsv or gain_offset")
         if mode == "hsv" and len(band_order) != 3:
-            raise ValueError(
-                f"HSV radiometry for {modality} requires exactly three bands in "
-                f"input_band_order; got {band_order}"
-            )
+            # HSV needs three bands (e.g. a single panchromatic band placed in
+            # AERIAL_RGBI): fall back to the band-agnostic gain/offset.
+            print(f"[!] data.augmentation.radiometry.{modality}: mode hsv needs 3 input "
+                  f"bands, got {len(band_order)}; using gain_offset instead.")
+            mode = radiometry_cfg["mode"] = "gain_offset"
         if mode == "gain_offset":
             radiometry_cfg.setdefault("gain_range", [0.9, 1.1])
             radiometry_cfg.setdefault("offset_range", [0.0, 0.0])
@@ -485,6 +582,60 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
                 values = radiometry_cfg[key]
                 if len(values) != 2 or values[0] > values[1]:
                     raise ValueError(f"{modality}: {key} must be an ordered pair")
+            shared = radiometry_cfg.get("shared_gain_range")
+            if shared is not None:
+                if (not isinstance(shared, (list, tuple)) or len(shared) != 2
+                        or not 0 < float(shared[0]) <= float(shared[1])):
+                    raise ValueError(
+                        f"{modality}: shared_gain_range must be an ordered pair of "
+                        "positive factors, e.g. [0.7, 1.3]"
+                    )
+                radiometry_cfg["shared_gain_range"] = [float(v) for v in shared]
+        elif "shared_gain_range" in radiometry_cfg:
+            raise ValueError(
+                f"{modality}: shared_gain_range is a gain_offset option; "
+                "hsv already varies brightness/contrast (brightness_delta, contrast_range)"
+            )
+
+    spatial_resolution = augmentation.setdefault("spatial_resolution", {})
+    if not isinstance(spatial_resolution, dict):
+        raise ValueError("data.augmentation.spatial_resolution must be a mapping")
+    allowed_keys = {
+        "enabled", "probability", "source_gsd", "target_gsd_range", "target_gsd_mean",
+        "target_gsd_std", "distribution", "normal_weight", "downsampling", "upsampling",
+    }
+    for modality, resolution_cfg in spatial_resolution.items():
+        location = f"data.augmentation.spatial_resolution.{modality}"
+        if modality not in modalities:
+            raise ValueError(f"{location} references an unknown modality")
+        unknown = set(resolution_cfg) - allowed_keys
+        if unknown:
+            raise ValueError(f"{location} has unknown keys {sorted(unknown)}")
+        resolution_cfg["enabled"] = bool(
+            resolution_cfg.get("enabled", False)
+            and modalities[modality]["enabled"]
+            and augmentation["enabled"]
+        )
+        resolution_cfg["probability"] = _probability(
+            resolution_cfg.get("probability", 1.0), f"{location}.probability"
+        )
+        source = float(resolution_cfg.setdefault("source_gsd", 0.20))
+        low, high = (float(v) for v in resolution_cfg.setdefault("target_gsd_range", [0.20, 0.80]))
+        if not 0 < source <= low <= high:
+            raise ValueError(f"{location}: need 0 < source_gsd <= target_gsd_range[0] <= target_gsd_range[1]")
+        mean = float(resolution_cfg.setdefault("target_gsd_mean", (low + high) / 2))
+        std = float(resolution_cfg.setdefault("target_gsd_std", 0.15))
+        weight = float(resolution_cfg.setdefault("normal_weight", 0.70))
+        if std <= 0 or not 0 <= weight <= 1 or not low <= mean <= high:
+            raise ValueError(
+                f"{location}: target_gsd_std must be > 0, normal_weight in [0, 1] "
+                "and target_gsd_mean inside target_gsd_range"
+            )
+        # Optional keys, single supported value each.
+        for key, allowed in (("distribution", "normal_uniform_mixture"),
+                             ("downsampling", "area"), ("upsampling", "bilinear")):
+            if resolution_cfg.get(key, allowed) != allowed:
+                raise ValueError(f"{location}.{key} only supports '{allowed}'")
 
     tasks = cfg["segmentation_tasks"]
     enabled_tasks = [name for name, task in tasks.items() if task.get("enabled", False)]
@@ -623,6 +774,12 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
         ohem.setdefault("enabled", False)
         ohem.setdefault("threshold", 0.7)
         ohem.setdefault("minimum_pixels", 100000)
+        ohem.setdefault("normalize_by", "all_pixels")
+        if ohem["normalize_by"] not in {"all_pixels", "valid_pixels"}:
+            raise ValueError(
+                f"segmentation_tasks.{task_name}.loss.ohem.normalize_by must be "
+                "all_pixels or valid_pixels"
+            )
 
     cfg.pop("schema_version", None)
     for sensor in ("sentinel1", "sentinel2"):
@@ -755,6 +912,7 @@ def compile_runtime_config(resolved: Dict[str, Any]) -> Dict[str, Any]:
                     "enabled": bool(ohem["enabled"]),
                     "thresh": float(ohem["threshold"]),
                     "min_kept": int(ohem["minimum_pixels"]),
+                    "normalize_by": ohem.get("normalize_by", "all_pixels"),
                 }
             },
         }

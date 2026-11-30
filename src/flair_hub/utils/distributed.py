@@ -24,10 +24,8 @@ _ReturnT = TypeVar("_ReturnT")
 def global_rank(environment: Mapping[str, str] | None = None) -> int:
     """Return the launcher-provided global rank, defaulting to zero.
 
-    ``LOCAL_RANK`` is deliberately not used on its own: every node has a local
-    rank zero, so treating it as a global rank causes concurrent writes in a
-    multi-node job.  Torchrun, Slurm and common MPI launchers all expose one of
-    the global-rank variables checked here.
+    Reads the global-rank variables set by torchrun, Slurm and common MPI
+    launchers. ``LOCAL_RANK`` is not a global rank on multi-node jobs.
     """
     env = os.environ if environment is None else environment
     for key in _GLOBAL_RANK_ENV_KEYS:

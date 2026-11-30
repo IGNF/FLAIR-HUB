@@ -45,7 +45,8 @@ def filter_time_series(
     data_array: np.ndarray,
     max_cloud_value: int = 1,
     max_snow_value: int = 1,
-    max_fraction_covered: float = 0.05
+    max_fraction_covered: float = 0.05,
+    fallback_dates: int = 5,
 ) -> np.ndarray:
     """
     Filters time steps based on per-pixel cloud and snow values across an image sequence.
@@ -54,6 +55,7 @@ def filter_time_series(
         max_cloud_value (int): Maximum acceptable cloud mask value.
         max_snow_value (int): Maximum acceptable snow mask value.
         max_fraction_covered (float): Maximum allowed fraction of pixels covered by clouds or snow.
+        fallback_dates (int): When no date passes, number of least-cloudy dates kept.
     Returns:
         np.ndarray: Boolean mask of shape (T,) indicating which time steps are retained.
     """
@@ -61,9 +63,12 @@ def filter_time_series(
     num_pix = data_array.shape[2] * data_array.shape[3]
     threshold = (1 - max_fraction_covered) * num_pix
     selected_idx = np.sum(select, axis=(1, 2)) >= threshold
-    if not np.any(selected_idx):
-        select = data_array[:, 0, :, :] <= max_snow_value
-        selected_idx = np.sum(select, axis=(1, 2)) >= threshold
+    if not np.any(selected_idx) and len(selected_idx):
+        # No clear date: keep the least cloudy dates (snow ignored), in chronological order.
+        cloud_fraction = np.mean(data_array[:, 1, :, :] > max_cloud_value, axis=(1, 2))
+        keep = np.argsort(cloud_fraction, kind="stable")[:max(1, min(fallback_dates, len(cloud_fraction)))]
+        selected_idx = np.zeros(len(cloud_fraction), dtype=bool)
+        selected_idx[keep] = True
     return selected_idx
 
 

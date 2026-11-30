@@ -63,7 +63,7 @@ class UTAE(nn.Module):
             encoder (bool): If true, the feature maps instead of the class scores are returned (default False)
             return_maps (bool): If true, the feature maps instead of the class scores are returned (default False)
             feature_map_source (str): Feature pyramid returned alongside class
-                scores. ``decoder`` preserves the historical U-TAE behaviour;
+                scores. ``decoder`` returns decoder feature maps;
                 ``encoder`` returns temporally aggregated encoder features in
                 shallow-to-deep order for fusion with an image backbone.
             pad_value (float): Value used by the dataloader for temporal padding.

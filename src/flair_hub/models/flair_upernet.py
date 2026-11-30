@@ -163,7 +163,7 @@ class FLAIRUPerHead(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self) -> None:
-        """Mirror MMCV defaults and its Normal(std=.01) classifier override."""
+        """Kaiming init for convolutions, unit norms, Normal(std=0.01) classifier."""
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(
@@ -241,7 +241,7 @@ class FLAIRUPerHead(nn.Module):
 
 
 class FLAIRUPerDecoder(nn.Module):
-    """Adapter preserving the ``.seg_model(*features)`` project interface."""
+    """UPerNet decoder called as ``.seg_model(*features)``."""
 
     architecture_name = "upernet_flair_hub"
 

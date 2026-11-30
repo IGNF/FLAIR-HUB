@@ -80,7 +80,7 @@ class FCNAuxHead(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self) -> None:
-        """Match ConvModule and BaseDecodeHead classifier initialization."""
+        """Kaiming init for the convolution, unit norm, Normal(std=0.01) classifier."""
         nn.init.kaiming_normal_(
             self.conv[0].weight,
             mode="fan_out",

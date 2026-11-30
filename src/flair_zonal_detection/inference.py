@@ -33,6 +33,7 @@ from flair_zonal_detection.model_utils import (
                                                 compute_patch_sizes
 )
 from flair_zonal_detection.slicing import generate_patches_from_reference
+from flair_zonal_detection.blending import SeamBlender
 from flair_hub.utils.class_config import model_class_indices, class_codes, output_dtype
 
 
@@ -261,6 +262,51 @@ def inference_and_write(
     amp_dtype = torch.bfloat16 if precision == 'bf16-mixed' else torch.float16
     use_amp = device.type == 'cuda' and precision != '32-true'
 
+    blend_width = int(config.get('blend_width', 0))
+    if blend_width and needs_rescale:
+        print("[!] inference.blending is ignored when output_resolution differs from the "
+              "reference resolution; seams are written as before.")
+        blend_width = 0
+    blenders = {}
+    if blend_width:
+        img_h = int(round((image_bounds['top'] - image_bounds['bottom']) / out_res))
+        img_w = int(round((image_bounds['right'] - image_bounds['left']) / out_res))
+
+        def core_rect(row):
+            top = int(round((image_bounds['top'] - row['top']) / out_res))
+            left = int(round((row['left'] - image_bounds['left']) / out_res))
+            bottom = min(img_h, top + int(round((row['top'] - row['bottom']) / out_res)))
+            right = min(img_w, left + int(round((row['right'] - row['left']) / out_res)))
+            return top, left, bottom, right
+
+        probe = SeamBlender((img_h, img_w), [], blend_width)
+        tile_rects = [probe.extended_rect(core_rect(row)) for _, row in tiles_gdf.iterrows()]
+        blenders = {task: SeamBlender((img_h, img_w), tile_rects, blend_width)
+                    for task in config['labels']}
+
+    def format_logits(task_name, logit_patch):
+        """(C, h, w) float logits -> array written to the task raster."""
+        if output_type == "argmax":
+            prediction = convert(logit_patch, "argmax")
+            return output_codes[task_name][prediction].astype(output_dtype(config["labels_configs"][task_name]))
+        prediction = convert(logit_patch, output_type)
+        restored = np.zeros(
+            (len(config['labels_configs'][task_name]['value_name']), *prediction.shape[1:]),
+            dtype=prediction.dtype
+        )
+        positions = {code: i for i, code in enumerate(class_codes(config['labels_configs'][task_name]))}
+        restored[[positions[int(code)] for code in output_codes[task_name]]] = prediction
+        return restored
+
+    def writer(task_name):
+        def write(array, rect):
+            top, left, bottom, right = rect
+            window = Window(col_off=left, row_off=top, width=right - left, height=bottom - top)
+            array = array if array.ndim == 3 else array[None]
+            for c in range(array.shape[0]):
+                output_files[task_name].write(array[c], c + 1, window=window)
+        return write
+
     for batch in tqdm(dataloader, file=sys.stdout):
         inputs = {
             mod: batch[mod].to(device)
@@ -277,6 +323,25 @@ def inference_and_write(
             device_type=device.type, dtype=amp_dtype, enabled=use_amp
         ):
             logits_tasks, _ = model(inputs)
+
+        if blenders:
+            for task_name, logits in logits_tasks.items():
+                write = writer(task_name)
+                for i in range(len(indices)):
+                    row = rows.iloc[i]
+                    rect = blenders[task_name].extended_rect(core_rect(row))
+                    core_top, core_left = core_rect(row)[:2]
+                    y0 = margin_px - (core_top - rect[0])
+                    x0 = margin_px - (core_left - rect[1])
+                    tile_logits = logits[i, :, y0:y0 + rect[2] - rect[0], x0:x0 + rect[3] - rect[1]]
+                    if output_type == "argmax":
+                        reduced = output_codes[task_name][tile_logits.argmax(0).cpu().numpy()][None].astype(
+                            output_dtype(config["labels_configs"][task_name]))
+                    else:
+                        reduced = format_logits(task_name, tile_logits.float().cpu().numpy())
+                    blenders[task_name].add(rect, tile_logits, reduced,
+                                            lambda arr, t=task_name: format_logits(t, arr), write)
+            continue
 
         for task_name, logits in logits_tasks.items():
             gpu_argmax = output_type == 'argmax'
@@ -348,6 +413,9 @@ def inference_and_write(
                 else:
                     for c in range(prediction.shape[0]):
                         output_files[task_name].write(prediction[c], c + 1, window=window)
+
+    for task_name, blender in blenders.items():
+        blender.flush(lambda arr, t=task_name: format_logits(t, arr), writer(task_name))
 
     for dst in output_files.values():
         dst.close()

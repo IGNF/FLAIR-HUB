@@ -19,6 +19,42 @@ from flair_hub.data.utils_data.sentinel import (
                                                 filter_time_series,
                                                 temporal_average
 )
+from rasterio.windows import Window
+
+
+def read_window_reflect(reader: DatasetReader, window: Window, indexes: list,
+                        out_hw: Tuple[int, int], resampling: Resampling) -> np.ndarray:
+    """Read ``window`` resampled to ``out_hw``; the part outside the raster is mirrored.
+
+    Windows inside the raster are read directly. At the zone border the
+    in-raster part is read at the same output scale and mirrored outward.
+    """
+    out_h, out_w = out_hw
+    col0, row0 = float(window.col_off), float(window.row_off)
+    col1, row1 = col0 + float(window.width), row0 + float(window.height)
+    ic0, ir0 = max(col0, 0.0), max(row0, 0.0)
+    ic1, ir1 = min(col1, float(reader.width)), min(row1, float(reader.height))
+    if ic0 <= col0 and ir0 <= row0 and ic1 >= col1 and ir1 >= row1:
+        return reader.read(indexes=indexes, window=window, out_shape=(len(indexes), out_h, out_w),
+                           resampling=resampling, boundless=True, fill_value=0)
+    if ic1 <= ic0 or ir1 <= ir0:  # window entirely outside: nothing to mirror
+        return np.zeros((len(indexes), out_h, out_w), dtype=reader.dtypes[0])
+    sx, sy = out_w / (col1 - col0), out_h / (row1 - row0)
+    dx0 = min(out_w - 1, max(0, int(round((ic0 - col0) * sx))))
+    dy0 = min(out_h - 1, max(0, int(round((ir0 - row0) * sy))))
+    dx1 = max(dx0 + 1, min(out_w, int(round((ic1 - col0) * sx))))
+    dy1 = max(dy0 + 1, min(out_h, int(round((ir1 - row0) * sy))))
+    inner = reader.read(
+        indexes=indexes,
+        window=Window(ic0, ir0, ic1 - ic0, ir1 - ir0),
+        out_shape=(len(indexes), dy1 - dy0, dx1 - dx0),
+        resampling=resampling,
+    )
+    pad = ((0, 0), (dy0, out_h - dy1), (dx0, out_w - dx1))
+    mode = "reflect" if min(inner.shape[1:]) > 1 else "edge"
+    return np.pad(inner, pad, mode=mode)
+
+
 class MultiModalSlicedDataset(Dataset):
     """
     Dataset for loading geospatial patches across multiple modalities (mono- and multi-temporal).
@@ -116,14 +152,8 @@ class MultiModalSlicedDataset(Dataset):
         else:
             indexes = cfg['channels']
 
-        patch = reader.read(
-            indexes=indexes,
-            window=window,
-            out_shape=(len(indexes), patch_size, patch_size),
-            resampling=Resampling.bilinear,
-            boundless=True,
-            fill_value=0
-        )
+        patch = read_window_reflect(reader, window, indexes, (patch_size, patch_size),
+                                    Resampling.bilinear)
         return patch, window
 
     def _normalize_patch(self, patch: np.ndarray, cfg: Dict[str, Any]) -> np.ndarray:
@@ -162,10 +192,9 @@ class MultiModalSlicedDataset(Dataset):
             count = 2 * len(dates)
             if self.mask_reader.count != count:
                 raise ValueError('Cloud mask band count does not match acquisition dates')
-            mask = self.mask_reader.read(
-                indexes=list(range(1, count + 1)), window=mask_window,
-                out_shape=(count, mask_h, mask_w), resampling=Resampling.nearest,
-                boundless=True, fill_value=100)
+            # Mirrored like the image at the zone border.
+            mask = read_window_reflect(self.mask_reader, mask_window, list(range(1, count + 1)),
+                                       (mask_h, mask_w), Resampling.nearest)
             mask = reshape_sentinel(mask, 2)
         return prepare_time_series(
             patch, dates, diff_dates, mask=mask,
