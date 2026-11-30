@@ -26,13 +26,10 @@ segmentation_tasks:
       18: undefined
     class_weights:
       default: 1.0
-      exceptions: {15: 0.0, 16: 0.0, 17: 0.0, 18: 0.0}
+      exceptions: {15: 0.0, 16: 0.0, 17: 0.0, 18: 0.0} # weight 0 excludes the class
       per_modality_exceptions: {} # e.g. {AERIAL_RGBI: {1: 2.0, 14: 0.5}}
     loss:
       ohem: {enabled: true, threshold: 0.7, minimum_pixels: 100000}
-
-
-
 
   ALL_LABEL-LPIS:
     enabled: false

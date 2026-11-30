@@ -11,6 +11,7 @@ inference:
   num_workers: 0
   patch_size: 2048
   margin: 512
+  blending: false
   output_resolution: 0.2
 output:
   folder: ./results/zonal

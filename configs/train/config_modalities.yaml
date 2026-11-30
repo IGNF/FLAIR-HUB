@@ -4,12 +4,16 @@ data:
 
     AERIAL_RGBI:
       enabled: true
-      input_band_order: [4, 2, 1]
+      band_names: {1: R, 2: G, 3: B, 4: NIR} # file band number -> band name
+      input_bands: [NIR, R, G] # network input order, by name
       normalization:
         type: custom # [custom, scaling, without]
-        # scaling uses explicit scale/offset; aerial default scale is 1/255.
-        mean: [123.675, 116.28, 103.53]  # RVB Imagenet [123.675, 116.28, 103.53] RVB-IR FHUB [105.66, 111.35, 102.18, 106.59]
-        std: [58.395, 57.12, 57.375] # RVB Imagenet [58.395, 57.12, 57.375] RVB-IR FHUB [52.23, 45.62, 44.30, 39.78]
+        # ImageNet statistics
+        mean: {NIR: 123.675, R: 116.28, G: 103.53}
+        std: {NIR: 58.395, R: 57.12, G: 57.375}
+        # FLAIR-HUB aerial statistics (train split):
+        # mean: {R: 105.66, G: 111.36, B: 102.19, NIR: 106.83}
+        # std: {R: 52.40, G: 45.81, B: 44.61, NIR: 39.71}
       auxiliary_loss: {enabled: true, weight: 0.4}
       dropout_probability: 0.0
 
@@ -24,6 +28,7 @@ data:
       enabled: false
       normalization:
         type: custom
+        # one value per network channel: [DSM, DSM - DTM] with stack_with_dsm: true, [DSM - DTM] otherwise
         mean: [311.06, 311.06]
         std: [537.55, 537.55]
       auxiliary_loss: {enabled: false, weight: 0.4}
@@ -67,12 +72,12 @@ data:
       maximum_cloud: 1 # [0-100]
       maximum_snow: 1 # [0-100]
       maximum_covered_fraction: 0.05
-      temporal_average: false
+      temporal_average: false # [false, monthly, semi-monthly]
     sentinel1:
-      temporal_average: false
+      temporal_average: false # [false, monthly, semi-monthly]
     elevation:
-      derive_elevation: true
-      stack_with_dsm: true
+      derive_elevation: true # DSM - DTM
+      stack_with_dsm: true # input [DSM, DSM - DTM] instead of [DSM - DTM]
 
   augmentation:
 
@@ -87,10 +92,20 @@ data:
       rotation_probability: 0.5
       rotation_degrees: [-90.0, 90.0]
 
+    spatial_resolution: # simulated coarser GSD on the same pixel grid (inputs only)
+      AERIAL_RGBI:
+        enabled: false
+        probability: 0.8 # share of degraded samples
+        source_gsd: 0.20 # native GSD, in metres
+        target_gsd_range: [0.20, 1.00] # simulated GSD bounds, lower bound >= source_gsd
+        target_gsd_mean: 0.50 # centre of the truncated normal
+        target_gsd_std: 0.15
+        normal_weight: 0.70 # share of draws from the normal, the rest is uniform over target_gsd_range
+
     radiometry:
       AERIAL_RGBI:
         enabled: true
-        mode: hsv # hsv for 3-channel UInt8; otherwise gain_offset to preserve datarange
+        mode: hsv # [hsv, gain_offset]; hsv requires 3 bands in [0, 255]
         brightness_delta: 32
         contrast_range: [0.5, 1.5]
         saturation_range: [0.5, 1.5]
@@ -99,5 +114,6 @@ data:
       SPOT_RGBI:
         enabled: false
         mode: gain_offset
-        gain_range: [0.9, 1.1]
-        offset_range: [0.0, 0.0]
+        gain_range: [0.9, 1.1] # drawn per band
+        offset_range: [0.0, 0.0] # drawn per band, native units
+        # shared_gain_range: [0.6, 1.4] # one factor for all bands: value * gain * shared_gain + offset

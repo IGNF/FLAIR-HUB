@@ -22,7 +22,7 @@ training:
   validation:
     every: 7000
 
-  batch_size: 2
+  batch_size: 2 # per GPU
   seed: 2058167048
 
   optimizer:
@@ -39,14 +39,14 @@ training:
 
 hardware:
   accelerator: gpu    # [gpu, cpu, auto]
-  precision: 16-mixed # [16-mixed, 32-true] on V100
+  precision: 16-mixed # [16-mixed, bf16-mixed, 32-true]
   num_nodes: 1
   gpus_per_node: 1
   num_workers: 8
 
 checkpoints:
   initialize_from: null # [null, /path/to/checkpoint.ckpt, /path/to/weights.safetensors]
-  # reset_task_heads: true  # optional fine-tuning reset when class semantics change
+  # reset_task_heads: true # reinitialize the task output layers when initializing from a checkpoint
   resume_from: null     # [null, auto, /path/to/full_checkpoint.ckpt]
   best:
     monitor: val_miou

@@ -3,13 +3,13 @@ model:
   monotemporal:
 
     encoder:
-      name: swin_large_patch4_window12_384.ms_in22k
+      name: swin_large_patch4_window12_384.ms_in22k # timm/SMP encoder name
       weights: imagenet # [imagenet, null]
-      drop_path_rate: 0.3 # encoder stochastic depth; applied with decoder.provider=flair_hub, ignored with smp
+      drop_path_rate: 0.3 # stochastic depth; applied with provider flair_hub, ignored with smp
 
     decoder:
-      name: upernet     # e.g. [upernet, unet, unetplusplus, deeplabv3plus]
-      provider: flair_hub # [flair_hub has upernet only otherwise smp]
+      name: upernet # e.g. [upernet, unet, unetplusplus, deeplabv3plus]
+      provider: flair_hub # [flair_hub, smp]; flair_hub provides upernet only
 
       upernet_flair_hub_params:
         channels: 768
@@ -18,17 +18,17 @@ model:
         norm: sync_batchnorm # [sync_batchnorm, batchnorm, groupnorm]
         align_corners: false
 
-    auxiliary_head: # mono-temporal auxiliary losses, with either decoder provider
+    auxiliary_head: # used by modalities with auxiliary_loss enabled
       channels: 256
       dropout: 0.1
       norm: sync_batchnorm # [sync_batchnorm, batchnorm, groupnorm]
 
   multitemporal:
 
-    ref_date: '05-15'
+    ref_date: '05-15' # MM-DD
     encoder_widths: [64, 64, 64, 128]
     decoder_widths: [32, 32, 64, 128]
-    head_hidden_channels: [32, 19] # output channel count is derived from active tasks/classes
+    head_hidden_channels: [32, 19] # the output channel count is derived from the active classes
     str_conv_k: 3
     str_conv_s: 1
     str_conv_p: 1
