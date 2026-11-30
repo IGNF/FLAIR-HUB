@@ -538,7 +538,7 @@ Run:
 
 
 ## Reference
-Cite the following article if you use the FLAIR #1 dataset:
+Cite the following article if you use the FLAIR-HUB dataset:
 
 ```bibtex
 @article{GARIOUD2026271,
