@@ -176,6 +176,7 @@ def init_outputs(config: Dict, ref_img: DatasetReader) -> Tuple[Dict[str, Datase
 
             profile = ref_img.profile.copy()
             profile.update({
+                "driver": "GTiff", # Force Gtiff
                 "count": num_classes if output_type == "class_prob" else 1,
                 "dtype": "uint8" if output_type == "class_prob" else output_dtype(config["labels_configs"][task_name]),
                 "compress": "lzw"
@@ -219,15 +220,17 @@ def resample_prediction(prediction: np.ndarray, scale: float) -> np.ndarray:
     """
     Resample prediction using nearest-neighbor zoom.
 
+    Pixels are aligned on their edges (grid_mode) and border pixels are
+    replicated (mode='nearest'), so tile edges keep their predicted values.
+
     Handles both:
     - (H, W) for argmax
     - (C, H, W) for logits/class-probabilities
     """
     if prediction.ndim == 2:
-        return zoom(prediction, zoom=scale, order=0)
+        return zoom(prediction, zoom=scale, order=0, grid_mode=True, mode='nearest')
     elif prediction.ndim == 3:
-        c, h, w = prediction.shape
-        return zoom(prediction, zoom=(1, scale, scale), order=0)
+        return zoom(prediction, zoom=(1, scale, scale), order=0, grid_mode=True, mode='nearest')
     else:
         raise ValueError(f"Unexpected prediction shape: {prediction.shape}")
 
