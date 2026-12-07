@@ -16,6 +16,7 @@ RESOLVED_CONFIG_ORDER = (
     "checkpoints",
     "logging",
     "data",
+    "augmentation",
     "model",
     "segmentation_tasks",
 )

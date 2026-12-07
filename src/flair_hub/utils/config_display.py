@@ -65,24 +65,33 @@ def print_recap(config: dict,
                     label = f" ({labels[int(band)]})" if int(band) in labels else ""
                     print(f"    channel {channel} <- band {band}{label}: mean {mean:g}, std {std:g}")
         print(f"- active outputs          : {', '.join(config.get('labels', []))}")
-        print(
-            f"- augmentations           : "
-            f"{display_config['data']['augmentation']['enabled']}"
-        )
-        if display_config["data"]["augmentation"]["enabled"]:
-            radiometry = display_config["data"]["augmentation"].get(
-                "radiometry", {}
+        augmentation = display_config["augmentation"]
+        print(f"- augmentations           : {augmentation['enabled']}")
+        if augmentation["enabled"]:
+            geometry = augmentation["geometry"]
+            crop, flip, rotation = geometry["crop"], geometry["flip"], geometry["rotation"]
+            print(
+                f"    geometry            : zoom {geometry['zoom_range']}, "
+                f"crop max class share {crop['max_class_share']:g} "
+                f"({crop.get('reference_task') or 'first task'}), "
+                f"flip h/v {flip['horizontal_probability']:g}/{flip['vertical_probability']:g}, "
+                f"rotation p {rotation['probability']:g} in {rotation['degrees']} deg"
             )
-            for name, radiometry_cfg in radiometry.items():
-                if not radiometry_cfg.get("enabled", False):
+            for name, settings in augmentation.get("per_modality", {}).items():
+                if name not in active_inputs:
                     continue
-                band_order = display_config["data"]["modalities"][name].get(
-                    "input_band_order", []
-                )
-                print(
-                    f"- radiometric augmentation: {name}, "
-                    f"{radiometry_cfg.get('mode', 'hsv')}, bands {band_order}"
-                )
+                parts = []
+                radiometry = settings.get("radiometry", {})
+                if radiometry.get("enabled", False):
+                    parts.append(f"radiometry {radiometry['mode']}")
+                blur = settings.get("resolution_blur", {})
+                if blur.get("enabled", False):
+                    parts.append(
+                        f"resolution blur p {blur['probability']:g}, "
+                        f"{blur['native_gsd']:g} m -> {blur['simulated_gsd']['range']} m"
+                    )
+                if parts:
+                    print(f"    {name:<20}: {', '.join(parts)}")
 
     hyper = config.get("hyperparams", {})
     hardware = config.get("hardware", {})

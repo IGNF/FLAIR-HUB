@@ -37,6 +37,10 @@ def load_config(path: str) -> dict:
     checkpoint_path = _relative_to(config_file, artifacts["checkpoint"])
     with open(resolved_path, "r", encoding="utf-8") as stream:
         public_training = yaml.safe_load(stream) or {}
+    # Training augmentation plays no part in inference: it is not validated, so
+    # resolved configs written with any augmentation layout can be deployed.
+    public_training.pop("augmentation", None)
+    public_training.get("data", {}).pop("augmentation", None)
     runtime = load_and_compile_public_config(public_training)
     runtime["paths"]["ckpt_model_path"] = checkpoint_path
 

@@ -1,0 +1,38 @@
+augmentation:
+
+  enabled: true # master switch, also gates per_modality
+
+  geometry: # every input and every label, one draw per sample
+    zoom_range: [0.5, 2.0] # < 1 shrinks objects: apparent GSD = native GSD / zoom (0.2 m: 0.5 -> 0.4 m, 2.0 -> 0.1 m)
+    crop: {reference_task: AERIAL_LABEL-COSIA, max_class_share: 0.75} # crops retried until the dominant class is below this share; acts when zoom > 1
+    flip: {horizontal_probability: 0.0, vertical_probability: 0.0}
+    rotation: {probability: 0.5, degrees: [-90.0, 90.0]} # uniform angle; corners: 0 for inputs, ignored for labels
+
+  per_modality: # pixel values only, never labels; skipped when the modality is disabled
+
+    AERIAL_RGBI:
+      radiometry:
+        enabled: true
+        mode: hsv # [hsv, gain_offset]; hsv requires 3 bands in [0, 255], each step applied with p = 0.5
+        brightness_delta: 32 # [0, 255] units
+        contrast_range: [0.5, 1.5]
+        saturation_range: [0.5, 1.5]
+        hue_delta: 18 # OpenCV hue units (0-179), 18 = 36 degrees
+      resolution_blur: # coarser GSD simulated on the same pixel grid: removes detail, object size unchanged (see zoom_range)
+        enabled: false
+        probability: 0.8 # share of blurred samples
+        native_gsd: 0.20 # metres
+        simulated_gsd: {range: [0.20, 1.00], mean: 0.50, std: 0.15, normal_share: 0.70} # truncated normal, rest uniform over range
+
+    SPOT_RGBI:
+      radiometry:
+        enabled: false
+        mode: gain_offset # any band count, native units
+        per_band_gain_range: [0.9, 1.1]
+        per_band_offset_range: [0.0, 0.0]
+        # global_gain_range: [0.6, 1.4] # one factor for all bands and dates: value * gain * global_gain + offset
+      resolution_blur:
+        enabled: false
+        probability: 0.8
+        native_gsd: 1.60
+        simulated_gsd: {range: [1.60, 3.20], mean: 2.00, std: 0.40, normal_share: 0.70}

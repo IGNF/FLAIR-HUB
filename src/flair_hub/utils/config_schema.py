@@ -135,6 +135,170 @@ def _normalization_channel_count(modality: str, cfg: dict, preprocessing: dict) 
     return len(cfg.get("input_band_order", [1, 2]))
 
 
+AUGMENTATION_MOVED = (
+    "data.augmentation moved to the top-level augmentation section "
+    "(configs/train/config_augmentation.yaml). Renamed keys: "
+    "geometry.scale_range -> geometry.zoom_range; "
+    "geometry.cropping_reference_task / category_max_ratio -> geometry.crop.reference_task / max_class_share; "
+    "geometry.*_flip_probability -> geometry.flip.*_probability; "
+    "geometry.rotation_probability / rotation_degrees -> geometry.rotation.probability / degrees; "
+    "spatial_resolution.<MODALITY> -> per_modality.<MODALITY>.resolution_blur "
+    "(source_gsd -> native_gsd, target_gsd_* -> simulated_gsd.{range, mean, std}, "
+    "normal_weight -> simulated_gsd.normal_share); "
+    "radiometry.<MODALITY> -> per_modality.<MODALITY>.radiometry "
+    "(gain_range / offset_range / shared_gain_range -> per_band_gain_range / "
+    "per_band_offset_range / global_gain_range)"
+)
+
+HSV_KEYS = {"brightness_delta", "contrast_range", "saturation_range", "hue_delta"}
+GAIN_OFFSET_KEYS = {"per_band_gain_range", "per_band_offset_range", "global_gain_range"}
+
+
+def _ordered_pair(value: Any, location: str, *, positive: bool = False) -> list:
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or float(value[0]) > float(value[1])
+            or (positive and float(value[0]) <= 0)):
+        kind = "positive values" if positive else "values"
+        raise ValueError(f"{location} must be an ordered pair of {kind}, e.g. [low, high]")
+    return [float(v) for v in value]
+
+
+def _mapping(parent: dict, key: str, location: str, allowed: set) -> dict:
+    """Return parent[key] as a mapping (created if missing) after checking its keys."""
+    value = parent.setdefault(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{location} must be a mapping")
+    unknown = set(value) - allowed
+    if unknown:
+        raise ValueError(f"{location} has unknown keys {sorted(unknown)}; allowed: {sorted(allowed)}")
+    return value
+
+
+def _resolve_radiometry(modality: str, settings: dict, modality_cfg: dict, active: bool) -> None:
+    location = f"augmentation.per_modality.{modality}.radiometry"
+    settings["enabled"] = bool(settings.get("enabled", False)) and active
+    if not settings["enabled"]:
+        return
+    band_count = len(modality_cfg.get("input_band_order") or [])
+    mode = settings.setdefault(
+        "mode", "hsv" if modality == "AERIAL_RGBI" and band_count == 3 else "gain_offset")
+    if mode not in {"hsv", "gain_offset"}:
+        raise ValueError(f"{location}.mode must be hsv or gain_offset")
+    if mode == "hsv" and band_count != 3:
+        # HSV needs three bands (e.g. a single panchromatic band placed in
+        # AERIAL_RGBI): fall back to the band-agnostic gain/offset.
+        print(f"[!] {location}: mode hsv needs 3 input bands, got {band_count}; "
+              "using gain_offset with its default ranges instead.")
+        mode = settings["mode"] = "gain_offset"
+        for key in HSV_KEYS:
+            settings.pop(key, None)
+    other_keys = (GAIN_OFFSET_KEYS if mode == "hsv" else HSV_KEYS) & set(settings)
+    if other_keys:
+        raise ValueError(f"{location}: {sorted(other_keys)} do not apply to mode {mode}")
+    if mode == "hsv":
+        settings["brightness_delta"] = float(settings.get("brightness_delta", 32))
+        for key in ("contrast_range", "saturation_range"):
+            settings[key] = _ordered_pair(settings.get(key, [0.5, 1.5]), f"{location}.{key}",
+                                          positive=True)
+        hue_delta = settings.get("hue_delta", 18)
+        if isinstance(hue_delta, bool) or int(hue_delta) != hue_delta or not 1 <= int(hue_delta) <= 90:
+            raise ValueError(f"{location}.hue_delta must be an integer in [1, 90] (OpenCV hue units)")
+        settings["hue_delta"] = int(hue_delta)
+    else:
+        settings["per_band_gain_range"] = _ordered_pair(
+            settings.get("per_band_gain_range", [0.9, 1.1]), f"{location}.per_band_gain_range")
+        settings["per_band_offset_range"] = _ordered_pair(
+            settings.get("per_band_offset_range", [0.0, 0.0]), f"{location}.per_band_offset_range")
+        if settings.get("global_gain_range") is not None:
+            settings["global_gain_range"] = _ordered_pair(
+                settings["global_gain_range"], f"{location}.global_gain_range", positive=True)
+        else:
+            settings.pop("global_gain_range", None)
+
+
+def _resolve_resolution_blur(modality: str, settings: dict, active: bool) -> None:
+    location = f"augmentation.per_modality.{modality}.resolution_blur"
+    settings["enabled"] = bool(settings.get("enabled", False)) and active
+    settings["probability"] = _probability(settings.get("probability", 1.0), f"{location}.probability")
+    native = float(_require(settings, "native_gsd", location))
+    simulated = _mapping(settings, "simulated_gsd", f"{location}.simulated_gsd",
+                         {"range", "mean", "std", "normal_share"})
+    low, high = _ordered_pair(_require(simulated, "range", f"{location}.simulated_gsd"),
+                              f"{location}.simulated_gsd.range", positive=True)
+    if not 0 < native <= low:
+        raise ValueError(f"{location}: need 0 < native_gsd <= simulated_gsd.range[0]")
+    settings["native_gsd"] = native
+    simulated["range"] = [low, high]
+    simulated["mean"] = float(simulated.get("mean", (low + high) / 2))
+    simulated["std"] = float(simulated.get("std", 0.15))
+    simulated["normal_share"] = _probability(simulated.get("normal_share", 0.70),
+                                             f"{location}.simulated_gsd.normal_share")
+    if simulated["std"] <= 0 or not low <= simulated["mean"] <= high:
+        raise ValueError(f"{location}.simulated_gsd: std must be > 0 and mean inside range")
+
+
+def _resolve_augmentation(cfg: dict, modalities: dict, enabled_tasks: list) -> None:
+    """Validate the top-level ``augmentation`` section and fill its defaults."""
+    if "augmentation" in cfg["data"]:
+        raise ValueError(AUGMENTATION_MOVED)
+    augmentation = cfg.setdefault("augmentation", {})
+    if not isinstance(augmentation, dict):
+        raise ValueError("augmentation must be a mapping")
+    unknown = set(augmentation) - {"enabled", "geometry", "per_modality"}
+    if unknown:
+        raise ValueError(f"augmentation has unknown keys {sorted(unknown)}; "
+                         "allowed: ['enabled', 'geometry', 'per_modality']")
+    augmentation["enabled"] = bool(augmentation.get("enabled", False))
+
+    geometry = _mapping(augmentation, "geometry", "augmentation.geometry",
+                        {"zoom_range", "crop", "flip", "rotation"})
+    geometry["zoom_range"] = _ordered_pair(geometry.get("zoom_range", [1.0, 1.0]),
+                                           "augmentation.geometry.zoom_range", positive=True)
+    crop = _mapping(geometry, "crop", "augmentation.geometry.crop",
+                    {"reference_task", "max_class_share"})
+    share = float(crop.get("max_class_share", 1.0))
+    if not 0 < share <= 1:
+        raise ValueError("augmentation.geometry.crop.max_class_share must be in (0, 1]")
+    crop["max_class_share"] = share
+    if len(enabled_tasks) == 1:
+        crop["reference_task"] = enabled_tasks[0]
+    reference = crop.get("reference_task")
+    if reference is not None and reference not in enabled_tasks:
+        raise ValueError("augmentation.geometry.crop.reference_task must name an enabled segmentation task")
+    flip = _mapping(geometry, "flip", "augmentation.geometry.flip",
+                    {"horizontal_probability", "vertical_probability"})
+    for key in ("horizontal_probability", "vertical_probability"):
+        flip[key] = _probability(flip.get(key, 0.0), f"augmentation.geometry.flip.{key}")
+    rotation = _mapping(geometry, "rotation", "augmentation.geometry.rotation",
+                        {"probability", "degrees"})
+    rotation["probability"] = _probability(rotation.get("probability", 0.0),
+                                           "augmentation.geometry.rotation.probability")
+    rotation["degrees"] = _ordered_pair(rotation.get("degrees", [0.0, 0.0]),
+                                        "augmentation.geometry.rotation.degrees")
+
+    per_modality = augmentation.setdefault("per_modality", {})
+    if not isinstance(per_modality, dict):
+        raise ValueError("augmentation.per_modality must map modality names to settings")
+    for modality, modality_settings in per_modality.items():
+        location = f"augmentation.per_modality.{modality}"
+        if modality not in modalities:
+            raise ValueError(f"{location} references an unknown modality")
+        modality_settings = _mapping(per_modality, modality, location,
+                                     {"radiometry", "resolution_blur"})
+        active = augmentation["enabled"] and modalities[modality]["enabled"]
+        if "radiometry" in modality_settings:
+            _resolve_radiometry(modality, _mapping(modality_settings, "radiometry",
+                                                   f"{location}.radiometry",
+                                                   {"enabled", "mode"} | HSV_KEYS | GAIN_OFFSET_KEYS),
+                                modalities[modality], active)
+        if "resolution_blur" in modality_settings:
+            _resolve_resolution_blur(modality, _mapping(modality_settings, "resolution_blur",
+                                                        f"{location}.resolution_blur",
+                                                        {"enabled", "probability", "native_gsd",
+                                                         "simulated_gsd"}),
+                                     active)
+
+
 def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and fill defaults in the public V2 configuration."""
     cfg = deepcopy(config)
@@ -501,159 +665,11 @@ def resolve_public_config(config: Dict[str, Any]) -> Dict[str, Any]:
     if not active_modalities:
         raise ValueError("At least one data modality must be enabled")
 
-    augmentation = data.setdefault("augmentation", {})
-    if "degradation" in augmentation:
-        raise ValueError(
-            "data.augmentation.degradation was removed; use data.augmentation.spatial_resolution"
-        )
-    unknown = set(augmentation) - {"enabled", "geometry", "spatial_resolution", "radiometry"}
-    if unknown:
-        raise ValueError(f"data.augmentation has unknown keys {sorted(unknown)}")
-    augmentation["enabled"] = bool(augmentation.get("enabled", False))
-    geometry = augmentation.setdefault("geometry", {})
-    removed_geometry = {"scale_distribution", "antialias", "psf_sigma", "rotation_mode"}
-    if removed_geometry & set(geometry):
-        raise ValueError(
-            f"data.augmentation.geometry: {sorted(removed_geometry & set(geometry))} were removed; "
-            "use data.augmentation.spatial_resolution for resolution robustness"
-        )
-    unknown = set(geometry) - {
-        "scale_range", "category_max_ratio", "horizontal_flip_probability",
-        "vertical_flip_probability", "rotation_probability", "rotation_degrees",
-        "cropping_reference_task", "crop_reference_task", "crop_size",
-    }
-    if unknown:
-        raise ValueError(f"data.augmentation.geometry has unknown keys {sorted(unknown)}")
-    geometry.setdefault("scale_range", [1.0, 1.0])
-    geometry.setdefault("category_max_ratio", 1.0)
-    geometry.setdefault("horizontal_flip_probability", 0.0)
-    geometry.setdefault("vertical_flip_probability", 0.0)
-    geometry.setdefault("rotation_probability", 0.0)
-    geometry.setdefault("rotation_degrees", [0.0, 0.0])
-    if len(geometry["scale_range"]) != 2 or min(geometry["scale_range"]) <= 0:
-        raise ValueError("data.augmentation.geometry.scale_range must contain two positive values")
-    if "crop_size" in geometry:
-        raise ValueError(
-            "data.augmentation.geometry.crop_size is no longer configurable; "
-            "the crop size is inferred from each patch before augmentation"
-        )
-    for key in (
-        "horizontal_flip_probability",
-        "vertical_flip_probability",
-        "rotation_probability",
-    ):
-        geometry[key] = _probability(
-            geometry[key], f"data.augmentation.geometry.{key}"
-        )
-
-    radiometry = augmentation.setdefault("radiometry", {})
-    if not isinstance(radiometry, dict):
-        raise ValueError("data.augmentation.radiometry must be a mapping")
-    for modality, radiometry_cfg in radiometry.items():
-        if modality not in modalities:
-            raise ValueError(
-                f"data.augmentation.radiometry references unknown modality {modality}"
-            )
-        if not isinstance(radiometry_cfg, dict):
-            raise ValueError(
-                f"data.augmentation.radiometry.{modality} must be a mapping"
-            )
-        radiometry_cfg["enabled"] = bool(radiometry_cfg.get("enabled", False))
-        if not modalities[modality]["enabled"]:
-            radiometry_cfg["enabled"] = False
-            continue
-        if not augmentation["enabled"] or not radiometry_cfg["enabled"]:
-            continue
-        band_order = modalities[modality].get("input_band_order") or []
-        mode = radiometry_cfg.setdefault("mode",
-            "hsv" if modality == "AERIAL_RGBI" and len(band_order) == 3 else "gain_offset")
-        if mode not in {"hsv", "gain_offset"}:
-            raise ValueError(f"{modality}: radiometry.mode must be hsv or gain_offset")
-        if mode == "hsv" and len(band_order) != 3:
-            # HSV needs three bands (e.g. a single panchromatic band placed in
-            # AERIAL_RGBI): fall back to the band-agnostic gain/offset.
-            print(f"[!] data.augmentation.radiometry.{modality}: mode hsv needs 3 input "
-                  f"bands, got {len(band_order)}; using gain_offset instead.")
-            mode = radiometry_cfg["mode"] = "gain_offset"
-        if mode == "gain_offset":
-            radiometry_cfg.setdefault("gain_range", [0.9, 1.1])
-            radiometry_cfg.setdefault("offset_range", [0.0, 0.0])
-            for key in ("gain_range", "offset_range"):
-                values = radiometry_cfg[key]
-                if len(values) != 2 or values[0] > values[1]:
-                    raise ValueError(f"{modality}: {key} must be an ordered pair")
-            shared = radiometry_cfg.get("shared_gain_range")
-            if shared is not None:
-                if (not isinstance(shared, (list, tuple)) or len(shared) != 2
-                        or not 0 < float(shared[0]) <= float(shared[1])):
-                    raise ValueError(
-                        f"{modality}: shared_gain_range must be an ordered pair of "
-                        "positive factors, e.g. [0.7, 1.3]"
-                    )
-                radiometry_cfg["shared_gain_range"] = [float(v) for v in shared]
-        elif "shared_gain_range" in radiometry_cfg:
-            raise ValueError(
-                f"{modality}: shared_gain_range is a gain_offset option; "
-                "hsv already varies brightness/contrast (brightness_delta, contrast_range)"
-            )
-
-    spatial_resolution = augmentation.setdefault("spatial_resolution", {})
-    if not isinstance(spatial_resolution, dict):
-        raise ValueError("data.augmentation.spatial_resolution must be a mapping")
-    allowed_keys = {
-        "enabled", "probability", "source_gsd", "target_gsd_range", "target_gsd_mean",
-        "target_gsd_std", "distribution", "normal_weight", "downsampling", "upsampling",
-    }
-    for modality, resolution_cfg in spatial_resolution.items():
-        location = f"data.augmentation.spatial_resolution.{modality}"
-        if modality not in modalities:
-            raise ValueError(f"{location} references an unknown modality")
-        unknown = set(resolution_cfg) - allowed_keys
-        if unknown:
-            raise ValueError(f"{location} has unknown keys {sorted(unknown)}")
-        resolution_cfg["enabled"] = bool(
-            resolution_cfg.get("enabled", False)
-            and modalities[modality]["enabled"]
-            and augmentation["enabled"]
-        )
-        resolution_cfg["probability"] = _probability(
-            resolution_cfg.get("probability", 1.0), f"{location}.probability"
-        )
-        source = float(resolution_cfg.setdefault("source_gsd", 0.20))
-        low, high = (float(v) for v in resolution_cfg.setdefault("target_gsd_range", [0.20, 0.80]))
-        if not 0 < source <= low <= high:
-            raise ValueError(f"{location}: need 0 < source_gsd <= target_gsd_range[0] <= target_gsd_range[1]")
-        mean = float(resolution_cfg.setdefault("target_gsd_mean", (low + high) / 2))
-        std = float(resolution_cfg.setdefault("target_gsd_std", 0.15))
-        weight = float(resolution_cfg.setdefault("normal_weight", 0.70))
-        if std <= 0 or not 0 <= weight <= 1 or not low <= mean <= high:
-            raise ValueError(
-                f"{location}: target_gsd_std must be > 0, normal_weight in [0, 1] "
-                "and target_gsd_mean inside target_gsd_range"
-            )
-        # Optional keys, single supported value each.
-        for key, allowed in (("distribution", "normal_uniform_mixture"),
-                             ("downsampling", "area"), ("upsampling", "bilinear")):
-            if resolution_cfg.get(key, allowed) != allowed:
-                raise ValueError(f"{location}.{key} only supports '{allowed}'")
-
     tasks = cfg["segmentation_tasks"]
     enabled_tasks = [name for name, task in tasks.items() if task.get("enabled", False)]
     if not enabled_tasks:
         raise ValueError("At least one segmentation task must be enabled")
-    if "crop_reference_task" in geometry:
-        legacy = geometry.pop("crop_reference_task")
-        if "cropping_reference_task" in geometry and geometry["cropping_reference_task"] != legacy:
-            raise ValueError("Conflicting cropping reference tasks")
-        geometry.setdefault("cropping_reference_task", legacy)
-    crop_reference = geometry.get("cropping_reference_task")
-    if len(enabled_tasks) == 1:
-        geometry["cropping_reference_task"] = enabled_tasks[0]
-        crop_reference = enabled_tasks[0]
-    if crop_reference is not None and crop_reference not in enabled_tasks:
-        raise ValueError(
-            "data.augmentation.geometry.cropping_reference_task must name an enabled segmentation task"
-        )
+    _resolve_augmentation(cfg, modalities, enabled_tasks)
     for task in tasks.values():
         task.pop("model_output", None)
     for task_name in enabled_tasks:
@@ -885,7 +901,7 @@ def compile_runtime_config(resolved: Dict[str, Any]) -> Dict[str, Any]:
             "temporal_average_sentinel1": sentinel1.get("temporal_average", False),
             "calc_elevation": bool(elevation.get("derive_elevation", False)),
             "calc_elevation_stack_dsm": bool(elevation.get("stack_with_dsm", False)),
-            "use_augmentation": bool(cfg["data"]["augmentation"]["enabled"]),
+            "use_augmentation": bool(cfg["augmentation"]["enabled"]),
         },
         "normalization": normalization,
     }
@@ -1020,7 +1036,7 @@ def compile_runtime_config(resolved: Dict[str, Any]) -> Dict[str, Any]:
             "fusion": deepcopy(model["fusion"]),
         },
         "modalities": modality_runtime,
-        "augmentation": deepcopy(cfg["data"]["augmentation"]),
+        "augmentation": deepcopy(cfg["augmentation"]),
         "labels": enabled_tasks,
         "labels_configs": labels_configs,
         "paths": {

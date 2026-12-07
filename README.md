@@ -21,7 +21,7 @@ This version replaces the original FLAIR-HUB code. The main changes are:
 
 - **Configuration**: reorganized and validated YAML files, bands selected by name, and a complete `resolved_config.yaml` saved by every run and reused by zonal inference.
 - **Model**: configurable UPerNet decoder and auxiliary heads; modality fusion by gated residual, window cross-attention or aligned concatenation at selected pyramid levels (instead of concatenation and 1×1 convolution at every level).
-- **Training**: cross-entropy + Lovasz-Softmax with optional OHEM; step-based schedules with warmup and cosine decay; full-state recovery checkpoints; synchronized scale, crop and rotation augmentation, radiometric and spatial-resolution augmentation (instead of flips and 90° rotations).
+- **Training**: cross-entropy + Lovasz-Softmax with optional OHEM; step-based schedules with warmup and cosine decay; full-state recovery checkpoints; synchronized zoom, crop and rotation augmentation, per-modality radiometric augmentation and resolution blur (instead of flips and 90° rotations).
 - **Classes**: label codes no longer need to be consecutive (e.g. 1, 5, 12, 40) and predictions are written with these codes. A class with weight 0 is removed from the model outputs, the loss and the metrics (instead of only cancelling its cross-entropy term).
 - **Zonal inference**: model, bands and normalization are read from the training run. Windows crossing the image border are completed by mirroring, and the optional `blending` averages neighbouring windows across their seams to avoid visible tile edges, without extra computation.
 
@@ -105,12 +105,13 @@ $ flairhub_zonal --config /path/configs/config_zonal_detection.yaml
 
 ## Configuration for flair-hub :page_facing_up:
 
-`--conf_folder` takes the folder of the four YAML files below ([`configs/train`](configs/train)), or a single YAML file. Relative paths are resolved from the working directory. Each run writes its full configuration to `resolved_config.yaml`.
+`--conf_folder` takes the folder of the five YAML files below ([`configs/train`](configs/train)), or a single YAML file. Relative paths are resolved from the working directory. Each run writes its full configuration to `resolved_config.yaml`.
 
 | File | Content |
 |---|---|
 | `config_task.yaml` | CSV and output paths, execution stages, training, hardware, checkpoints, logging |
-| `config_modalities.yaml` | modalities (bands, normalization, auxiliary loss), preprocessing, augmentation |
+| `config_modalities.yaml` | modalities (bands, normalization, auxiliary loss), preprocessing |
+| `config_augmentation.yaml` | geometry shared by inputs and labels, per-modality radiometry and resolution blur |
 | `config_models.yaml` | mono-temporal encoder/decoder, temporal model, fusion |
 | `config_supervision.yaml` | segmentation tasks, classes, class weights, loss |
 
@@ -224,49 +225,54 @@ data:
 
 If no Sentinel-2 date passes the cloud filter, the five least cloudy dates are kept. If no date is available, a masked zero frame is used.
 
+#### config_augmentation.yaml
+
+`geometry` is drawn once per sample and applied to every input and every label. `per_modality` changes input pixel values only, never labels; its entries are skipped when the modality is disabled. `enabled: false` turns everything off.
+
 ```yaml
-data:
-  augmentation:
-    enabled: true
-    geometry: # shared by all modalities and labels
-      scale_range: [0.5, 2.0]
-      cropping_reference_task: AERIAL_LABEL-COSIA # labels used to limit class dominance during random cropping
-      category_max_ratio: 0.75
-      horizontal_flip_probability: 0.0
-      vertical_flip_probability: 0.0
-      rotation_probability: 0.5
-      rotation_degrees: [-90.0, 90.0]
+augmentation:
+  enabled: true
+  geometry: # every input and every label, one draw per sample
+    zoom_range: [0.5, 2.0] # < 1 shrinks objects: apparent GSD = native GSD / zoom (0.2 m: 0.5 -> 0.4 m, 2.0 -> 0.1 m)
+    crop: {reference_task: AERIAL_LABEL-COSIA, max_class_share: 0.75}
+    flip: {horizontal_probability: 0.0, vertical_probability: 0.0}
+    rotation: {probability: 0.5, degrees: [-90.0, 90.0]}
 
-    spatial_resolution: # simulated coarser GSD on the same pixel grid (inputs only)
-      AERIAL_RGBI:
-        enabled: false
-        probability: 0.8 # share of degraded samples
-        source_gsd: 0.20 # native GSD, in metres
-        target_gsd_range: [0.20, 1.00] # lower bound >= source_gsd
-        target_gsd_mean: 0.50 # centre of the truncated normal
-        target_gsd_std: 0.15
-        normal_weight: 0.70 # share of draws from the normal, the rest is uniform over target_gsd_range
-
-    radiometry: # per modality, never applied to labels
-      AERIAL_RGBI:
+  per_modality: # pixel values only, never labels
+    AERIAL_RGBI:
+      radiometry:
         enabled: true
         mode: hsv # [hsv, gain_offset]; hsv requires 3 bands in [0, 255]
-        brightness_delta: 32
+        brightness_delta: 32 # [0, 255] units
         contrast_range: [0.5, 1.5]
         saturation_range: [0.5, 1.5]
-        hue_delta: 18
-      SPOT_RGBI:
+        hue_delta: 18 # OpenCV hue units (0-179), 18 = 36 degrees
+      resolution_blur: # coarser GSD on the same pixel grid: removes detail, object size unchanged
         enabled: false
-        mode: gain_offset
-        gain_range: [0.9, 1.1] # drawn per band
-        offset_range: [0.0, 0.0] # drawn per band, native units
-        shared_gain_range: [0.6, 1.4] # optional: one factor for all bands
+        probability: 0.8 # share of blurred samples
+        native_gsd: 0.20 # metres
+        simulated_gsd: {range: [0.20, 1.00], mean: 0.50, std: 0.15, normal_share: 0.70}
+    SPOT_RGBI:
+      radiometry:
+        enabled: false
+        mode: gain_offset # any band count, native units
+        per_band_gain_range: [0.9, 1.1]
+        per_band_offset_range: [0.0, 0.0]
+        global_gain_range: [0.6, 1.4] # optional: one factor for all bands and dates
+      resolution_blur:
+        enabled: false
+        probability: 0.8
+        native_gsd: 1.60
+        simulated_gsd: {range: [1.60, 3.20], mean: 2.00, std: 0.40, normal_share: 0.70}
 ```
 
-- `spatial_resolution` area-downsamples the input to a GSD drawn from a truncated normal mixed with a uniform, then restores it bilinearly to its pixel grid. It accepts `[C, H, W]` and `[T, C, H, W]` inputs.
-- `gain_offset` computes `value * gain * shared_gain + offset`; draws are shared across the dates of a time series.
-- `hsv` with a band count other than 3 switches to `gain_offset`, with a warning.
-- Normalization is applied after augmentation.
+- Order: resolution blur, zoom, crop, flips, radiometry, rotation. Normalization is applied after augmentation.
+- `zoom_range` is the only setting that changes object size in pixels, hence the input GSDs a model is robust to. A model trained on 0.2 m data with `zoom_range: [0.8, 1.2]` only sees objects at an apparent 0.17-0.25 m.
+- `crop`: after zooming in, up to ten crop positions are tried until the dominant class of `reference_task` covers less than `max_class_share`.
+- `rotation`: the angle is drawn uniformly in `degrees`; uncovered corners are 0 for inputs and ignored for labels.
+- `resolution_blur` area-downsamples the input to a GSD drawn from a truncated normal (`mean`, `std`) mixed with a uniform over `range` (`normal_share` of the draws from the normal), then restores it bilinearly to its pixel grid. It applies to any modality, `[C, H, W]` or `[T, C, H, W]`; a time series gets one GSD for all dates.
+- `gain_offset` computes `value * gain * global_gain + offset`, with `gain` and `offset` drawn per band; draws are shared across the dates of a time series. `hsv` parameters and `gain_offset` parameters cannot be mixed.
+- `hsv` with a band count other than 3 switches to `gain_offset` with its default ranges, with a warning.
 
 #### config_models.yaml
 

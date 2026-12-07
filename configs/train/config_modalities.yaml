@@ -36,11 +36,13 @@ data:
 
     SPOT_RGBI:
       enabled: false
-      input_band_order: [4, 1, 2]
+      band_names: {1: R, 2: G, 3: B, 4: NIR} # uint16, 64 x 64 px at 1.6 m
+      input_bands: [NIR, R, G] # same IRC composition as the aerial input
       normalization:
-        type: custom
-        mean: [433.26, 508.75, 467.77]
-        std: [312.76, 284.61, 226.02]
+        type: custom # [custom, scaling, without]
+        # FLAIR-HUB SPOT statistics (train split); ImageNet statistics do not apply to uint16 values
+        mean: {R: 433.63, G: 509.12, B: 468.30, NIR: 1134.58}
+        std: {R: 314.09, G: 286.21, B: 228.49, NIR: 530.77}
       auxiliary_loss: {enabled: false, weight: 0.4}
       dropout_probability: 0.0
 
@@ -78,42 +80,3 @@ data:
     elevation:
       derive_elevation: true # DSM - DTM
       stack_with_dsm: true # input [DSM, DSM - DTM] instead of [DSM - DTM]
-
-  augmentation:
-
-    enabled: true
-
-    geometry:
-      scale_range: [0.5, 2.0]
-      cropping_reference_task: AERIAL_LABEL-COSIA # labels used to limit class dominance during random cropping
-      category_max_ratio: 0.75
-      horizontal_flip_probability: 0.0
-      vertical_flip_probability: 0.0
-      rotation_probability: 0.5
-      rotation_degrees: [-90.0, 90.0]
-
-    spatial_resolution: # simulated coarser GSD on the same pixel grid (inputs only)
-      AERIAL_RGBI:
-        enabled: false
-        probability: 0.8 # share of degraded samples
-        source_gsd: 0.20 # native GSD, in metres
-        target_gsd_range: [0.20, 1.00] # simulated GSD bounds, lower bound >= source_gsd
-        target_gsd_mean: 0.50 # centre of the truncated normal
-        target_gsd_std: 0.15
-        normal_weight: 0.70 # share of draws from the normal, the rest is uniform over target_gsd_range
-
-    radiometry:
-      AERIAL_RGBI:
-        enabled: true
-        mode: hsv # [hsv, gain_offset]; hsv requires 3 bands in [0, 255]
-        brightness_delta: 32
-        contrast_range: [0.5, 1.5]
-        saturation_range: [0.5, 1.5]
-        hue_delta: 18
-
-      SPOT_RGBI:
-        enabled: false
-        mode: gain_offset
-        gain_range: [0.9, 1.1] # drawn per band
-        offset_range: [0.0, 0.0] # drawn per band, native units
-        # shared_gain_range: [0.6, 1.4] # one factor for all bands: value * gain * shared_gain + offset

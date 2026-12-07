@@ -264,12 +264,12 @@ def _apply_production_radiometry(
     if mode == "gain_offset":
         channels = value.shape[0] if value.ndim == 3 else value.shape[1]
         shape = (channels, 1, 1) if value.ndim == 3 else (1, channels, 1, 1)
-        gain = rng.uniform(*radiometry.get("gain_range", [0.9, 1.1]), size=shape)
-        offset = rng.uniform(*radiometry.get("offset_range", [0.0, 0.0]), size=shape)
-        shared_gain_range = radiometry.get("shared_gain_range")
-        if shared_gain_range is not None:
+        gain = rng.uniform(*radiometry.get("per_band_gain_range", [0.9, 1.1]), size=shape)
+        offset = rng.uniform(*radiometry.get("per_band_offset_range", [0.0, 0.0]), size=shape)
+        global_gain_range = radiometry.get("global_gain_range")
+        if global_gain_range is not None:
             # One factor for every band and date: brightness/contrast, band ratios unchanged.
-            gain = gain * float(rng.uniform(*shared_gain_range))
+            gain = gain * float(rng.uniform(*global_gain_range))
         return (value.astype(np.float32) * gain + offset).astype(np.float32)
     if not np.isfinite(value).all() or value.min() < 0 or value.max() > 255:
         raise ValueError(
@@ -312,16 +312,17 @@ def _fork_rng_without_advancing(rng, namespace: str) -> np.random.RandomState:
     return np.random.RandomState(seed)
 
 
-def apply_spatial_resolution_augmentation(
+def apply_resolution_blur(
     array: np.ndarray,
     settings: dict,
     *,
     rng=None,
 ) -> np.ndarray:
-    """Degrade effective spatial detail without changing the pixel grid.
+    """Simulate a coarser GSD on the same pixel grid: detail is lost, object size is kept.
 
-    Supports [C, H, W] and [T, C, H, W]. One target GSD is sampled
-    per call and shared across all bands and temporal frames. Labels must
+    The input is area-downsampled to a simulated GSD, then restored bilinearly to
+    its pixel grid. Supports [C, H, W] and [T, C, H, W]. One simulated GSD is
+    sampled per call and shared across all bands and temporal frames. Labels must
     never be passed to this function.
     """
     if rng is None:
@@ -331,22 +332,20 @@ def apply_spatial_resolution_augmentation(
 
     probability = float(settings.get("probability", 1.0))
     if not 0.0 <= probability <= 1.0:
-        raise ValueError("spatial_resolution.probability must be in [0, 1]")
+        raise ValueError("resolution_blur.probability must be in [0, 1]")
     if float(rng.random()) >= probability:
         return array
 
-    source = float(settings.get("source_gsd", 0.20))
-    low, high = map(float, settings.get("target_gsd_range", [0.20, 0.80]))
-    mean = float(settings.get("target_gsd_mean", 0.50))
-    std = float(settings.get("target_gsd_std", 0.15))
-    weight = float(settings.get("normal_weight", 0.70))
-    distribution = settings.get("distribution", "normal_uniform_mixture")
-    if source <= 0 or low <= 0 or high < low or low < source:
-        raise ValueError("GSD bounds must satisfy 0 < source_gsd <= low <= high")
+    native = float(settings["native_gsd"])
+    simulated = settings.get("simulated_gsd", {})
+    low, high = map(float, simulated["range"])
+    mean = float(simulated["mean"])
+    std = float(simulated["std"])
+    weight = float(simulated["normal_share"])
+    if native <= 0 or high < low or low < native:
+        raise ValueError("resolution_blur needs 0 < native_gsd <= simulated_gsd.range[0] <= range[1]")
     if not 0 <= weight <= 1 or std <= 0:
-        raise ValueError("normal_weight must be in [0,1] and std > 0")
-    if distribution != "normal_uniform_mixture":
-        raise ValueError(f"Unsupported spatial_resolution distribution: {distribution}")
+        raise ValueError("resolution_blur needs simulated_gsd.normal_share in [0, 1] and std > 0")
 
     if float(rng.random()) < weight:
         # Rejection sampling gives an actual truncated normal (not clipped tails).
@@ -361,15 +360,10 @@ def apply_spatial_resolution_augmentation(
         target = float(rng.uniform(low, high))
 
     h, w = array.shape[-2:]
-    new_h = max(1, min(h, int(round(h * source / target))))
-    new_w = max(1, min(w, int(round(w * source / target))))
+    new_h = max(1, min(h, int(round(h * native / target))))
+    new_w = max(1, min(w, int(round(w * native / target))))
     if (new_h, new_w) == (h, w):
         return array
-
-    if settings.get("downsampling", "area") != "area":
-        raise ValueError("Only area downsampling is supported")
-    if settings.get("upsampling", "bilinear") != "bilinear":
-        raise ValueError("Only bilinear upsampling is supported")
 
     original_dtype = array.dtype
     planes = array.reshape(-1, h, w)
@@ -399,15 +393,23 @@ def apply_configured_augmentations(
 ) -> dict:
     """Apply the configured augmentations to inputs and labels.
 
-    Geometry is sampled once and applied through relative crop positions, so
-    modalities keep their native resolutions. The same transform is applied to
-    every temporal frame and every segmentation task. Radiometry is set per
-    modality and never applied to labels.
+    ``config`` is the resolved top-level ``augmentation`` section. Geometry is
+    sampled once and applied through relative crop positions, so modalities keep
+    their native resolutions. The same transform is applied to every temporal
+    frame and every segmentation task. ``per_modality`` settings (resolution blur,
+    radiometry) only change input pixel values and are never applied to labels.
+
+    Order: resolution blur, zoom, crop, flips, radiometry, rotation.
     """
     if rng is None:
         rng = np.random
 
     geometry = config.get("geometry", {})
+    zoom_range = geometry.get("zoom_range", [1.0, 1.0])
+    crop = geometry.get("crop", {})
+    flip = geometry.get("flip", {})
+    rotation = geometry.get("rotation", {})
+    per_modality = config.get("per_modality", {})
     label_set = set(label_keys)
     spatial_keys = [
         key for key in input_keys + label_keys
@@ -419,19 +421,20 @@ def apply_configured_augmentations(
         return batch
 
     # Separate random stream: does not change the geometry/radiometry draws.
-    for key, settings in config.get("spatial_resolution", {}).items():
+    for key, modality_settings in per_modality.items():
+        settings = modality_settings.get("resolution_blur", {})
         if not settings.get("enabled", False) or key not in batch:
             continue
         if key in label_set:
-            raise ValueError(f"Spatial resolution must not be applied to label {key}")
+            raise ValueError(f"Resolution blur must not be applied to label {key}")
         modality_rng = _fork_rng_without_advancing(rng, f"spatial_resolution:{key}")
-        batch[key] = apply_spatial_resolution_augmentation(
+        batch[key] = apply_resolution_blur(
             batch[key], settings, rng=modality_rng
         )
 
     original_sizes = {key: batch[key].shape[-2:] for key in spatial_keys}
-    scale_low, scale_high = geometry.get("scale_range", [1.0, 1.0])
-    scale = float(rng.uniform(scale_low, scale_high))
+    zoom_low, zoom_high = zoom_range
+    scale = float(rng.uniform(zoom_low, zoom_high))
     for key in spatial_keys:
         height, width = original_sizes[key]
         batch[key] = _production_resize(
@@ -441,13 +444,13 @@ def apply_configured_augmentations(
             is_label=key in label_set,
         )
 
-    reference_key = geometry.get("cropping_reference_task")
+    reference_key = crop.get("reference_task")
     if reference_key not in label_set or reference_key not in batch:
         reference_key = next((key for key in label_keys if key in batch), spatial_keys[0])
     reference = batch[reference_key]
     target_h, target_w = original_sizes[reference_key]
 
-    cat_max_ratio = float(geometry.get("category_max_ratio", 1.0))
+    cat_max_ratio = float(crop.get("max_class_share", 1.0))
     ignore_index = -100
     ref_h, ref_w = reference.shape[-2:]
     if reference_key in label_set:
@@ -489,9 +492,10 @@ def apply_configured_augmentations(
             min(crop_w, current_w),
         )
 
-    hflip_probability = float(geometry.get("horizontal_flip_probability", 0.0))
-    vflip_probability = float(geometry.get("vertical_flip_probability", 0.0))
+    hflip_probability = float(flip.get("horizontal_probability", 0.0))
+    vflip_probability = float(flip.get("vertical_probability", 0.0))
     if hflip_probability == 0.0 and vflip_probability == 0.0:
+        # Double flip (no-op) keeps the random stream identical whether flips are used or not.
         if float(rng.random()) < 0.5:
             for key in spatial_keys:
                 batch[key] = _hflip_numpy(_hflip_numpy(batch[key]))
@@ -504,9 +508,9 @@ def apply_configured_augmentations(
                 batch[key] = _vflip_numpy(batch[key])
 
     radiometry_items = [
-        (key, radiometry)
-        for key, radiometry in config.get("radiometry", {}).items()
-        if radiometry.get("enabled", False) and key in batch
+        (key, modality_settings["radiometry"])
+        for key, modality_settings in per_modality.items()
+        if modality_settings.get("radiometry", {}).get("enabled", False) and key in batch
     ]
     aerial_radiometry = next(
         (item for item in radiometry_items if item[0] == "AERIAL_RGBI"),
@@ -518,8 +522,8 @@ def apply_configured_augmentations(
             batch[key], key, radiometry, rng
         )
 
-    rotate = float(rng.random()) < float(geometry.get("rotation_probability", 0.0))
-    angle_low, angle_high = geometry.get("rotation_degrees", [0.0, 0.0])
+    rotate = float(rng.random()) < float(rotation.get("probability", 0.0))
+    angle_low, angle_high = rotation.get("degrees", [0.0, 0.0])
     angle = float(rng.uniform(angle_low, angle_high))
 
     for key, radiometry in radiometry_items:
