@@ -490,7 +490,7 @@ DOI: https://doi.org/10.1016/j.isprsjprs.2026.04.017
 
 
 ## Acknowledgment
-The experiments conducted in this study were performed using HPC/AI resources provided by GENCI-IDRIS (Grant 2024-A0161013803, 2024-AD011014286R2 and 2025-A0181013803).
+The experiments conducted in this study were performed using HPC/AI resources provided by GENCI-IDRIS (Grant 2024-A0161013803, 2024-AD011014286R2, 2025-A0181013803, 2026-A0201013803).
 
 ## Dataset license
 
