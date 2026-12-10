@@ -60,6 +60,10 @@ def generate_patches_from_reference(config: Dict) -> gpd.GeoDataFrame:
                 x_coord = max_x + geo_margin[0] - geo_output_size[0]
             if y_coord + geo_output_size[1] > max_y + geo_margin[1]:
                 y_coord = max_y + geo_margin[1] - geo_output_size[1]
+            # Image narrower than the tile core: start the core at the left edge.
+            # Rows need no clamp: tiles stay anchored to the top edge, and rows
+            # below the image are cropped when written.
+            x_coord = max(x_coord, min_x - geo_margin[0])
 
             left = x_coord + geo_margin[0]
             right = min(x_coord + geo_output_size[0] - geo_margin[0], max_x)

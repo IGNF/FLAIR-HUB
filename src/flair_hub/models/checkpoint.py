@@ -203,6 +203,13 @@ def load_checkpoint(conf, seg_module, exit_on_fail=True):
             raise ValueError(f"Ambiguous checkpoint keys resolve to {target}")
         normalized[target] = value
     state = normalized
+    if not initializing:
+        # Swin windows follow the training input size: restore the trained ones.
+        from flair_hub.models.monotemp_model import match_swin_windows
+        adapted = match_swin_windows(seg_module, state)
+        if adapted:
+            print(f'[CHECKPOINT] Swin windows set from checkpoint (no shift) in {len(adapted)} blocks')
+            model_dict = seg_module.state_dict()
     saved_codes = checkpoint.get('output_class_codes')
     saved_names = checkpoint.get('nomenclatures')
     current_codes = {t: model_class_indices(conf['labels_configs'][t]) for t in conf['labels']}

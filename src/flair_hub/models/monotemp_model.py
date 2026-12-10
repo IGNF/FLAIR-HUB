@@ -1,10 +1,11 @@
+import math
 import re
 
 import torch.nn as nn
 import segmentation_models_pytorch as smp
 import timm
 
-from typing import Dict, Any
+from typing import Any, Dict, List
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
 
 
@@ -59,6 +60,41 @@ def _swinv2_window_kwargs(encoder: str, img_size: Any) -> Dict[str, Any]:
     )
     _log_window_change(arch, img_size, default, window)
     return {"window_size": window}
+
+
+def match_swin_windows(module: nn.Module, state: Dict[str, Any]) -> List[str]:
+    """Give timm Swin (v1) blocks the window size stored in their checkpoint.
+
+    timm shrinks a stage's window to its feature-map size when the map is not
+    larger than the window, and turns the shift off there. A model trained on
+    small inputs (e.g. 64 px SPOT patches) therefore stores smaller relative
+    position bias tables in its deeper stages than a model built for larger
+    inputs. Each block whose saved table is smaller than the built one gets the
+    saved window, without shift, as during training: the trained network then
+    runs unchanged on larger inputs. Blocks that already match are left as is.
+
+    Returns the names of the adapted blocks.
+    """
+    from timm.models.swin_transformer import SwinTransformerBlock
+
+    adapted = []
+    for name, block in module.named_modules():
+        if not isinstance(block, SwinTransformerBlock):
+            continue
+        saved = state.get(f"{name}.attn.relative_position_bias_table")
+        built = block.attn.relative_position_bias_table
+        if saved is None or saved.shape == built.shape or saved.shape[0] >= built.shape[0]:
+            continue
+        side = (math.isqrt(saved.shape[0]) + 1) // 2
+        if (2 * side - 1) ** 2 != saved.shape[0]:
+            continue
+        block.window_size = (side, side)
+        block.shift_size = block.target_shift_size = (0, 0)
+        block.window_area = side * side
+        block.attn.set_window_size((side, side))
+        block.register_buffer("attn_mask", None, persistent=False)
+        adapted.append(name)
+    return adapted
 
 
 def _rejects_img_size(exc: TypeError) -> bool:

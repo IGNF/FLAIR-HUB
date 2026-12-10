@@ -359,33 +359,36 @@ segmentation_tasks:
 
 ```yaml
 training_artifacts:
-  resolved_config: /path/to/run/resolved_config.yaml # model, inputs, normalization and tasks of the training run
-  checkpoint: /path/to/run/checkpoints/best.ckpt
+  resolved_config: /path/to/run/resolved_config.yaml # of the training run: model, inputs, band order, normalization, tasks
+  checkpoint: /path/to/run/checkpoints/best.ckpt # [.ckpt, .safetensors] of the same run
 
-inputs: # active modalities of the training run only
+inputs: # one entry per modality enabled in the training run, and only those:
+        # [AERIAL_RGBI, AERIAL-RLT_PAN, DEM_ELEV, SPOT_RGBI, SENTINEL2_TS, SENTINEL1-ASC_TS, SENTINEL1-DESC_TS]
+        # allowed keys: [raster, dates_file, cloud_mask_raster]
   AERIAL_RGBI:
-    raster: /path/to/aerial_mosaic.tif
-  SENTINEL2_TS:
-    raster: /path/to/sentinel2_timeseries.tif # all bands of each date stored consecutively
-    dates_file: /path/to/dates.txt # one YYYYMMDD date per line
-    cloud_mask_raster: /path/to/cloud_masks.tif # required with cloud filtering
+    raster: /path/to/aerial_mosaic.tif # GeoTIFF with the band layout of the training run
+  # SENTINEL2_TS:
+  #   raster: /path/to/sentinel2_timeseries.tif # all bands of each date stored consecutively
+  #   dates_file: /path/to/dates.txt # required for every *_TS input: one YYYYMMDD date per line
+  #   cloud_mask_raster: /path/to/cloud_masks.tif # required when the training run filtered clouds
 
 inference:
-  use_gpu: true
-  precision: auto # [auto, 32-true, 16-mixed, bf16-mixed]; auto = training precision
-  batch_size: 1
-  num_workers: 0
-  patch_size: 2048 # window size in pixels of the finest input grid
-  margin: 512 # border removed from each window, < patch_size / 2
-  blending: false # cross-fade neighbouring windows over margin / 4 pixels around seams
-  output_resolution: 0.2 # metres
+  use_gpu: true # [true, false]; falls back to CPU when no GPU is available
+  precision: auto # [auto, 32-true, 16-mixed, bf16-mixed]; auto = training precision; always 32-true on CPU
+  batch_size: 1 # integer >= 1
+  num_workers: 0 # integer >= 0
+  patch_size: 2048 # integer > 2 * margin, window size in pixels of the finest input grid
+  margin: 512 # integer >= 0 and < patch_size / 2, border removed from each window
+  blending: false # [true, false]; cross-fades neighbouring windows over margin / 8 pixels on each side of a seam
+                  # (needs margin >= 8; ignored when output_resolution differs from the finest input resolution)
+  output_resolution: 0.2 # metres, > 0; nearest-neighbour resampling when it differs from the finest input resolution
 
 output:
-  folder: ./results/zonal
-  name: aerial_prediction
-  type: argmax # [argmax, class_prob]
-  cloud_optimized_geotiff: true
-  write_slicing_grid: false
+  folder: ./results/zonal # created if missing; relative paths in this file are relative to the file itself
+  name: aerial_prediction # prefix of the written files
+  type: argmax # [argmax, class_prob]; argmax: one band of class codes, class_prob: one uint8 band per class (softmax x 255)
+  cloud_optimized_geotiff: true # [true, false]; write the result as a Cloud Optimized GeoTIFF (*_COG.tif)
+  write_slicing_grid: false # [true, false]; also save the processing windows as a GeoPackage
 ```
 
 Input rasters must share a projected CRS in metres with square north-up pixels. Windows crossing the raster border are completed by mirroring.
@@ -490,7 +493,7 @@ DOI: https://doi.org/10.1016/j.isprsjprs.2026.04.017
 
 
 ## Acknowledgment
-The experiments conducted in this study were performed using HPC/AI resources provided by GENCI-IDRIS (Grant 2024-A0161013803, 2024-AD011014286R2, 2025-A0181013803, 2026-A0201013803).
+The experiments conducted in this study were performed using HPC/AI resources provided by GENCI-IDRIS (Grant 2024-A0161013803, 2024-AD011014286R2 and 2025-A0181013803).
 
 ## Dataset license
 

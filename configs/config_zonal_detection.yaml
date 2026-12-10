@@ -1,21 +1,29 @@
 training_artifacts:
-  resolved_config: /path/to/run/resolved_config.yaml
-  checkpoint: /path/to/run/checkpoints/best.ckpt
-inputs:
+  resolved_config: /path/to/run/resolved_config.yaml 
+  checkpoint: /path/to/run/checkpoints/best.ckpt # [.ckpt, .safetensors] 
+
+inputs: 
   AERIAL_RGBI:
     raster: /path/to/aerial_mosaic.tif
+  # SENTINEL2_TS:
+  #   raster: /path/to/sentinel2_timeseries.tif # all bands of each date stored consecutively
+  #   dates_file: /path/to/dates.txt # required for every *_TS input: one YYYYMMDD date per line
+  #   cloud_mask_raster: /path/to/cloud_masks.tif # required when the training run filtered clouds
+
 inference:
-  use_gpu: true
-  precision: auto
-  batch_size: 1
-  num_workers: 0
+  use_gpu: true # [true, false]; falls back to CPU when no GPU is available
+  precision: auto # [auto, 32-true, 16-mixed, bf16-mixed]; auto = training precision
+  batch_size: 1 
+  num_workers: 0 
   patch_size: 2048
   margin: 512
-  blending: false
-  output_resolution: 0.2
+  blending: false # [true, false]; cross-fades neighbouring windows over margin 
+                  # (needs margin >= 8; ignored when output_resolution differs from the finest input resolution)
+  output_resolution: 0.2 # metres
+
 output:
-  folder: ./results/zonal
-  name: aerial_prediction
-  type: argmax
-  cloud_optimized_geotiff: true
-  write_slicing_grid: false
+  folder: ./results/zonal 
+  name: aerial_prediction 
+  type: argmax # [argmax, class_prob]; argmax: one band of class codes, class_prob: one uint8 band per class (softmax x 255)
+  cloud_optimized_geotiff: true # [true, false]
+  write_slicing_grid: false # [true, false]
