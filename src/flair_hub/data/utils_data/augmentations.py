@@ -157,7 +157,12 @@ def _production_photometric_distortion(
     hue_delta: int = 18,
 ) -> np.ndarray:
     """Apply brightness/contrast/saturation/hue to a declared pseudo-RGB input."""
-    image_hwc = np.moveaxis(image, 0, -1)
+    # uint8 from the start: patches are read as float32, and OpenCV's float HSV uses
+    # S in [0, 1] and H in [0, 360), which the uint8 saturation/hue steps below would corrupt
+    # whenever brightness and contrast were not drawn first.
+    image_hwc = np.ascontiguousarray(
+        np.clip(np.rint(np.moveaxis(image, 0, -1)), 0, 255).astype(np.uint8)
+    )
 
     if int(rng.randint(2)):
         image_hwc = _production_convert(
