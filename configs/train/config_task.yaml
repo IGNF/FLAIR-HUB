@@ -3,9 +3,9 @@ paths :
     out_folder: ../results/
     out_model_name: test-lib
 
-    train_csv: ../toy/TRAIN_FLAIR-INC_TOY.csv
-    val_csv: ../toy/VALID_FLAIR-INC_TOY.csv
-    test_csv: ../toy/TEST_FLAIR-INC_TOY.csv
+    train_csv: ../toy/TRAIN_FLAIR-HUB_TOY.csv
+    val_csv: ../toy/VALID_FLAIR-HUB_TOY.csv
+    test_csv: ../toy/TEST_FLAIR-HUB_TOY.csv
     global_mtd_folder: FLAIR-HUB/GLOBAL_ALL_MTD/
     ckpt_model_path: 
 
